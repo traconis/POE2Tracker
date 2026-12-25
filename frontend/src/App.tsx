@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { FormEvent, useEffect, useMemo, useState } from 'react';
 
 type BaseCurrency = 'exalted' | 'chaos' | 'vaal';
 
@@ -40,6 +40,7 @@ interface RouteResult {
 }
 
 const API_URL = import.meta.env.VITE_API_URL || 'https://poe2tracker.onrender.com';
+const TOKEN_KEY = 'poe2tracker_token';
 const BASE_CURRENCIES: BaseCurrency[] = ['exalted', 'chaos', 'vaal'];
 const LABELS: Record<BaseCurrency, string> = {
   exalted: 'Exalted',
@@ -47,7 +48,6 @@ const LABELS: Record<BaseCurrency, string> = {
   vaal: 'Vaal',
 };
 
-// How much `to` you receive when converting 1 unit of `from`
 function getConversionRate(from: BaseCurrency, to: BaseCurrency, cross: CrossRates): number {
   if (from === to) return 1;
   if (from === 'chaos' && to === 'exalted') return cross.chaosInExalted.sell;
@@ -59,12 +59,10 @@ function getConversionRate(from: BaseCurrency, to: BaseCurrency, cross: CrossRat
   return 1;
 }
 
-// How much `from` you must pay to acquire 1 unit of `to`
 function getCostRate(from: BaseCurrency, to: BaseCurrency, cross: CrossRates): number {
   return 1 / Math.max(getConversionRate(from, to, cross), 0.000001);
 }
 
-// Normalize any currency amount into Exalted for ranking across different start currencies
 function toExalted(amount: number, currency: BaseCurrency, cross: CrossRates): number {
   if (currency === 'exalted') return amount;
   if (currency === 'chaos') return amount * cross.chaosInExalted.sell;
@@ -72,6 +70,11 @@ function toExalted(amount: number, currency: BaseCurrency, cross: CrossRates): n
 }
 
 export default function App() {
+  const [token, setToken] = useState<string | null>(() => localStorage.getItem(TOKEN_KEY));
+  const [pinInput, setPinInput] = useState<string>('');
+  const [authLoading, setAuthLoading] = useState<boolean>(false);
+  const [authError, setAuthError] = useState<string | null>(null);
+
   const [meta, setMeta] = useState<{ league?: string; source?: string; updatedAt?: string }>({});
   const [targets, setTargets] = useState<TargetCurrency[]>([]);
   const [crossRates, setCrossRates] = useState<CrossRates | null>(null);
@@ -82,14 +85,54 @@ export default function App() {
   const [startFilter, setStartFilter] = useState<BaseCurrency | 'all'>('all');
   const [showEditor, setShowEditor] = useState<boolean>(false);
   const [expandedRouteId, setExpandedRouteId] = useState<string | null>(null);
-  const [loading, setLoading] = useState<boolean>(true);
+  const [loading, setLoading] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
 
-  const fetchRates = async (force = false) => {
+  const handleLogout = (reason?: string) => {
+    localStorage.removeItem(TOKEN_KEY);
+    setToken(null);
+    setTargets([]);
+    setCrossRates(null);
+    if (reason) setAuthError(reason);
+  };
+
+  const handleLogin = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!pinInput.trim()) return;
+    setAuthLoading(true);
+    setAuthError(null);
+    try {
+      const res = await fetch(`${API_URL}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ pin: pinInput.trim() }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data.detail || `Login failed (HTTP ${res.status})`);
+      }
+      localStorage.setItem(TOKEN_KEY, data.token);
+      setToken(data.token);
+      setPinInput('');
+    } catch (err) {
+      setAuthError(err instanceof Error ? err.message : 'Unable to unlock');
+    } finally {
+      setAuthLoading(false);
+    }
+  };
+
+  const fetchRates = async (force = false, activeToken = token) => {
+    if (!activeToken) return;
     setLoading(true);
     setError(null);
     try {
-      const res = await fetch(`${API_URL}/api/rates${force ? '?force=true' : ''}`);
+      const res = await fetch(`${API_URL}/api/rates${force ? '?force=true' : ''}`, {
+        headers: { Authorization: `Bearer ${activeToken}` },
+      });
+      if (res.status === 401) {
+        handleLogout('Session expired. Please enter your PIN.');
+        return;
+      }
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data = await res.json();
       setMeta({ league: data.league, source: data.source, updatedAt: data.updatedAt });
@@ -106,8 +149,10 @@ export default function App() {
   };
 
   useEffect(() => {
-    fetchRates(false);
-  }, []);
+    if (token) {
+      fetchRates(false, token);
+    }
+  }, [token]);
 
   const activeTarget = targets.find((t) => t.id === selectedId) || targets[0];
 
@@ -135,14 +180,12 @@ export default function App() {
     setCrossRates({ ...crossRates, [pair]: { ...crossRates[pair], [side]: num } });
   };
 
-  // Compute all 15 possible 2-step & 3-step trade combinations for the chosen currency
   const routes = useMemo<RouteResult[]>(() => {
     if (!activeTarget || !crossRates) return [];
     const results: RouteResult[] = [];
     const qty = Math.max(1, quantity);
 
     for (const start of BASE_CURRENCIES) {
-      // 1) Direct Flip: Start -> Target -> Start (2 steps)
       {
         const cost = qty * activeTarget.prices[start].buy;
         const revenue = qty * activeTarget.prices[start].sell;
@@ -178,8 +221,6 @@ export default function App() {
       for (const mid of BASE_CURRENCIES) {
         if (mid === start) continue;
 
-        // 2) Sell Bridge: Start -> Target -> Mid -> Start (3 steps)
-        // Example: Exalted -> Annulment -> Vaal -> Exalted
         {
           const cost = qty * activeTarget.prices[start].buy;
           const midReceived = qty * activeTarget.prices[mid].sell;
@@ -215,8 +256,6 @@ export default function App() {
           });
         }
 
-        // 3) Buy Bridge: Start -> Mid -> Target -> Start (3 steps)
-        // Example: Exalted -> Vaal -> Annulment -> Exalted
         {
           const midNeeded = qty * activeTarget.prices[mid].buy;
           const startToMidCost = getCostRate(start, mid, crossRates);
@@ -257,13 +296,53 @@ export default function App() {
     return results.sort((a, b) => b.profitInExalted - a.profitInExalted);
   }, [activeTarget, crossRates, quantity, targetRoi, goldPerOrbStep]);
 
+  // PIN Lock Screen
+  if (!token) {
+    return (
+      <div className="min-h-screen max-w-md mx-auto p-6 flex flex-col justify-center">
+        <form
+          onSubmit={handleLogin}
+          className="p-6 rounded-2xl bg-slate-900 border border-slate-800 space-y-4 shadow-xl"
+        >
+          <div className="text-center space-y-1">
+            <h1 className="text-xl font-bold text-amber-400">PoE 2 Flip Finder</h1>
+            <p className="text-xs text-slate-400">Enter your PIN to unlock</p>
+          </div>
+
+          <input
+            type="password"
+            autoComplete="current-password"
+            placeholder="Enter PIN / Passcode"
+            value={pinInput}
+            onChange={(e) => setPinInput(e.target.value)}
+            className="w-full rounded-xl bg-slate-950 border border-slate-700 px-4 py-3 text-center text-base tracking-widest focus:outline-none focus:border-amber-500"
+          />
+
+          {authError && (
+            <div className="p-3 rounded-xl bg-red-950/60 border border-red-800 text-xs text-red-200 text-center">
+              {authError}
+            </div>
+          )}
+
+          <button
+            type="submit"
+            disabled={authLoading}
+            className="w-full py-3 rounded-xl bg-amber-500 hover:bg-amber-400 disabled:opacity-50 text-slate-950 font-bold text-sm active:scale-95 transition"
+          >
+            {authLoading ? 'Waking server & verifying...' : 'Unlock'}
+          </button>
+        </form>
+      </div>
+    );
+  }
+
   const filteredRoutes =
     startFilter === 'all' ? routes : routes.filter((r) => r.startCurrency === startFilter);
   const bestRoute = filteredRoutes[0];
 
   return (
     <div className="min-h-screen max-w-md mx-auto p-4 pb-12 space-y-4">
-      <header className="flex items-center justify-between pt-1">
+      <header className="flex items-center justify-between pt-1 gap-2">
         <div>
           <h1 className="text-xl font-bold text-amber-400">PoE 2 Flip Finder</h1>
           <p className="text-xs text-slate-400">
@@ -272,12 +351,21 @@ export default function App() {
             {meta.updatedAt ? ` • ${meta.updatedAt}` : ''}
           </p>
         </div>
-        <button
-          onClick={() => fetchRates(true)}
-          className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs font-medium active:scale-95 transition"
-        >
-          Refresh Live
-        </button>
+        <div className="flex items-center gap-1.5">
+          <button
+            onClick={() => fetchRates(true)}
+            className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs font-medium active:scale-95 transition"
+          >
+            Refresh
+          </button>
+          <button
+            onClick={() => handleLogout()}
+            className="px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-slate-300 hover:text-white text-xs font-medium active:scale-95 transition"
+            title="Lock app"
+          >
+            Lock
+          </button>
+        </div>
       </header>
 
       {loading && (
@@ -294,7 +382,6 @@ export default function App() {
 
       {!loading && !error && activeTarget && crossRates && (
         <>
-          {/* Target Currency Selector */}
           <div className="flex gap-2 overflow-x-auto pb-1">
             {targets.map((t) => (
               <button
@@ -311,7 +398,6 @@ export default function App() {
             ))}
           </div>
 
-          {/* Quantity, Target ROI, Gold Fee */}
           <div className="grid grid-cols-3 gap-2 bg-slate-900 p-3 rounded-2xl border border-slate-800">
             <div>
               <label className="block text-[11px] text-slate-400 mb-1">Qty Orbs</label>
@@ -345,7 +431,6 @@ export default function App() {
             </div>
           </div>
 
-          {/* Optional Live Rate Override Editor (Collapsed by default) */}
           <button
             onClick={() => setShowEditor(!showEditor)}
             className="w-full py-2 px-3 rounded-xl bg-slate-900 border border-slate-800 text-xs font-medium text-amber-300 flex justify-between items-center"
@@ -417,7 +502,6 @@ export default function App() {
             </div>
           )}
 
-          {/* Start Currency Filter */}
           <div className="grid grid-cols-4 gap-1.5 bg-slate-900 p-1 rounded-xl">
             {(['all', 'exalted', 'chaos', 'vaal'] as const).map((f) => (
               <button
@@ -432,7 +516,6 @@ export default function App() {
             ))}
           </div>
 
-          {/* Best Route Spotlight */}
           {bestRoute && (
             <div className="p-4 rounded-2xl bg-emerald-950/40 border border-emerald-500/60 space-y-2.5">
               <div className="flex items-center justify-between">
@@ -483,7 +566,6 @@ export default function App() {
             </div>
           )}
 
-          {/* Ranked List of All Combinations */}
           <div className="space-y-2">
             <h2 className="text-xs font-semibold text-slate-400 uppercase tracking-wider">
               All Combinations ({filteredRoutes.length})
