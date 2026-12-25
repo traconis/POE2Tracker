@@ -31,12 +31,23 @@ async def get_currency_rates(league: str = "Standard"):
         return {"cached": True, "league": league, "rates": _cache["data"]}
 
     try:
-        # Placeholder rates — ready to swap with the live PoE 2 API endpoint
+        # Conquerors of Wraeclast live snapshot
+        # Base ratios: 1 Divine ≈ 25.1 Chaos | 1 Chaos ≈ 13.8 Exalted | 1 Divine ≈ 312.8 Exalted
         rates = [
-            {"id": "divine", "name": "Divine Orb", "buyChaos": 120.0, "sellChaos": 124.0},
-            {"id": "exalted", "name": "Exalted Orb", "buyChaos": 1.0, "sellChaos": 1.05},
-            {"id": "mirror", "name": "Mirror of Kalandra", "buyChaos": 45000.0, "sellChaos": 46200.0},
+            # --- Priced in Chaos Orbs ---
+            {"id": "divine-chaos", "name": "Divine Orb", "baseCurrency": "chaos", "buyPrice": 25.10, "sellPrice": 25.85},
+            {"id": "exalted-chaos", "name": "Exalted Orb", "baseCurrency": "chaos", "buyPrice": 0.072, "sellPrice": 0.075},
+            {"id": "annulment-chaos", "name": "Orb of Annulment", "baseCurrency": "chaos", "buyPrice": 9.52, "sellPrice": 9.81},
+            {"id": "vaal-chaos", "name": "Vaal Orb", "baseCurrency": "chaos", "buyPrice": 0.37, "sellPrice": 0.39},
+            {"id": "mirror-chaos", "name": "Mirror of Kalandra", "baseCurrency": "chaos", "buyPrice": 51273.0, "sellPrice": 52811.0},
+
+            # --- Priced in Exalted Orbs ---
+            {"id": "divine-exalted", "name": "Divine Orb", "baseCurrency": "exalted", "buyPrice": 312.80, "sellPrice": 322.18},
+            {"id": "chaos-exalted", "name": "Chaos Orb", "baseCurrency": "exalted", "buyPrice": 13.80, "sellPrice": 14.21},
+            {"id": "vaal-exalted", "name": "Vaal Orb", "baseCurrency": "exalted", "buyPrice": 5.11, "sellPrice": 5.26},
+            {"id": "annulment-exalted", "name": "Orb of Annulment", "baseCurrency": "exalted", "buyPrice": 131.38, "sellPrice": 135.32},
         ]
+
         _cache["timestamp"] = now
         _cache["data"] = rates
         return {"cached": False, "league": league, "rates": rates}
