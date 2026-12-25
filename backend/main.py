@@ -1,11 +1,15 @@
+import hashlib
+import hmac
+import os
 import time
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import quote
 
 import httpx
-from fastapi import FastAPI, HTTPException
+from fastapi import Depends, FastAPI, Header, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel
 
 app = FastAPI(title="PoE 2 Currency Simulator API")
 
@@ -21,8 +25,58 @@ HEADERS = {
     "Accept": "application/json",
 }
 
+TOKEN_TTL_SECONDS = 60 * 60 * 24 * 30  # 30 days
 CACHE_TTL_SECONDS = 120
 _cache: Dict[str, Any] = {"timestamp": 0, "data": None}
+
+
+class LoginRequest(BaseModel):
+    pin: str
+
+
+def get_app_pin() -> str:
+    pin = os.getenv("APP_PIN", "").strip()
+    if not pin:
+        raise HTTPException(
+            status_code=503,
+            detail="APP_PIN is not configured in Render Environment Variables.",
+        )
+    return pin
+
+
+def get_signing_secret() -> bytes:
+    secret = os.getenv("SESSION_SECRET", "").strip() or get_app_pin()
+    return f"poe2tracker-auth:{secret}".encode("utf-8")
+
+
+def create_token() -> str:
+    expires = int(time.time()) + TOKEN_TTL_SECONDS
+    sig = hmac.new(
+        get_signing_secret(), str(expires).encode("utf-8"), hashlib.sha256
+    ).hexdigest()
+    return f"{expires}.{sig}"
+
+
+def verify_token(token: str) -> bool:
+    try:
+        expires_str, sig = token.split(".", 1)
+        if int(expires_str) < int(time.time()):
+            return False
+        expected = hmac.new(
+            get_signing_secret(), expires_str.encode("utf-8"), hashlib.sha256
+        ).hexdigest()
+        return hmac.compare_digest(sig, expected)
+    except Exception:
+        return False
+
+
+def require_auth(authorization: Optional[str] = Header(default=None)):
+    if not authorization or not authorization.startswith("Bearer "):
+        raise HTTPException(status_code=401, detail="Authentication required")
+    token = authorization.removeprefix("Bearer ").strip()
+    if not verify_token(token):
+        raise HTTPException(status_code=401, detail="Invalid or expired session")
+
 
 # Map common API IDs/names to our normalized keys
 ALIASES = {
@@ -70,7 +124,6 @@ def extract_id(obj: Any) -> Optional[str]:
 async def fetch_poe2scout_pairs(
     client: httpx.AsyncClient, preferred_league: str
 ) -> Tuple[str, Dict[Tuple[str, str], float]]:
-    """Fetch pair-by-pair Currency Exchange rates from api.poe2scout.com."""
     leagues_res = await client.get("https://api.poe2scout.com/poe2/Leagues")
     leagues_res.raise_for_status()
     leagues = leagues_res.json()
@@ -83,7 +136,6 @@ async def fetch_poe2scout_pairs(
             else str(l)
             for l in leagues
         ]
-        # Match requested league if present, otherwise use the current active league
         match = next((n for n in names if preferred_league.lower() in n.lower()), None)
         league_name = match or names[0]
 
@@ -94,9 +146,10 @@ async def fetch_poe2scout_pairs(
     pairs_res.raise_for_status()
     raw_pairs = pairs_res.json()
     if isinstance(raw_pairs, dict):
-        raw_pairs = raw_pairs.get("items") or raw_pairs.get("pairs") or raw_pairs.get("data") or []
+        raw_pairs = (
+            raw_pairs.get("items") or raw_pairs.get("pairs") or raw_pairs.get("data") or []
+        )
 
-    # pair_rates[(a, b)] = how many units of `b` you get for 1 unit of `a`
     pair_rates: Dict[Tuple[str, str], float] = {}
 
     for p in raw_pairs:
@@ -110,7 +163,6 @@ async def fetch_poe2scout_pairs(
         d1 = p.get("currencyOneData") or p.get("currency_one_data") or {}
         d2 = p.get("currencyTwoData") or p.get("currency_two_data") or {}
 
-        # Try explicit pairPrice / relativePrice, or compute from traded volumes
         p1 = d1.get("pairPrice") or d1.get("relativePrice") or d1.get("relative_price")
         p2 = d2.get("pairPrice") or d2.get("relativePrice") or d2.get("relative_price")
 
@@ -118,8 +170,8 @@ async def fetch_poe2scout_pairs(
             v1 = d1.get("volumeTraded") or d1.get("volume_traded") or 0
             v2 = d2.get("volumeTraded") or d2.get("volume_traded") or 0
             if v1 and v2:
-                p1 = float(v2) / float(v1)  # units of c2 per 1 c1
-                p2 = float(v1) / float(v2)  # units of c1 per 1 c2
+                p1 = float(v2) / float(v1)
+                p2 = float(v1) / float(v2)
 
         if p1 and float(p1) > 0:
             pair_rates[(c1, c2)] = float(p1)
@@ -132,7 +184,6 @@ async def fetch_poe2scout_pairs(
 async def fetch_poeninja_values(
     client: httpx.AsyncClient, preferred_league: str
 ) -> Tuple[str, Dict[str, float]]:
-    """Fetch live Currency Exchange values from poe.ninja (normalized to primaryValue)."""
     leagues_res = await client.get("https://poe.ninja/poe2/api/economy/leagues")
     leagues_res.raise_for_status()
     leagues = leagues_res.json()
@@ -159,7 +210,6 @@ async def fetch_poeninja_values(
     if primary:
         values[primary] = 1.0
 
-    # Map item IDs to names from core.items if available
     id_to_name: Dict[str, str] = {}
     for item in core.get("items") or []:
         if isinstance(item, dict) and item.get("id"):
@@ -183,7 +233,6 @@ def get_pair_rate(
     scout_pairs: Dict[Tuple[str, str], float],
     ninja_vals: Dict[str, float],
 ) -> Optional[float]:
-    """Return how many `dst` orbs equal 1 `src` orb, preferring real pair-specific data."""
     if (src, dst) in scout_pairs:
         return scout_pairs[(src, dst)]
     if (dst, src) in scout_pairs and scout_pairs[(dst, src)] > 0:
@@ -198,7 +247,15 @@ def health_check():
     return {"status": "ok", "service": "POE2Tracker API"}
 
 
-@app.get("/api/rates")
+@app.post("/api/auth/login")
+def login(body: LoginRequest):
+    expected_pin = get_app_pin()
+    if not hmac.compare_digest(body.pin.strip(), expected_pin):
+        raise HTTPException(status_code=401, detail="Incorrect PIN")
+    return {"token": create_token()}
+
+
+@app.get("/api/rates", dependencies=[Depends(require_auth)])
 async def get_currency_rates(
     league: str = "Conquerors of Wraeclast", force: bool = False
 ):
@@ -212,7 +269,6 @@ async def get_currency_rates(
     resolved_league = league
 
     async with httpx.AsyncClient(headers=HEADERS, timeout=15.0, follow_redirects=True) as client:
-        # 1. Try poe2scout (pair-by-pair Currency Exchange rates)
         try:
             resolved_league, scout_pairs = await fetch_poe2scout_pairs(client, league)
             if scout_pairs:
@@ -220,7 +276,6 @@ async def get_currency_rates(
         except Exception:
             pass
 
-        # 2. Fetch poe.ninja as backup / gap-filler
         try:
             ninja_league, ninja_vals = await fetch_poeninja_values(client, league)
             if ninja_vals:
@@ -238,7 +293,6 @@ async def get_currency_rates(
 
     def make_buy_sell(src: str, dst: str) -> Dict[str, float]:
         rate = get_pair_rate(src, dst, scout_pairs, ninja_vals) or 0.0
-        # Live hourly digest is a completed-trade ratio; buy/sell both default to live rate
         rounded = round(rate, 4) if rate < 10 else round(rate, 2)
         return {"buy": rounded, "sell": rounded}
 
