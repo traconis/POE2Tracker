@@ -88,6 +88,9 @@ export default function App() {
   const [loading, setLoading] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
 
+  const [liveLoading, setLiveLoading] = useState<boolean>(false);
+  const [liveStatus, setLiveStatus] = useState<{ type: 'ok' | 'warn' | 'err'; text: string } | null>(null);
+
   const handleLogout = (reason?: string) => {
     localStorage.removeItem(TOKEN_KEY);
     setToken(null);
@@ -125,6 +128,7 @@ export default function App() {
     if (!activeToken) return;
     setLoading(true);
     setError(null);
+    setLiveStatus(null);
     try {
       const res = await fetch(`${API_URL}/api/rates${force ? '?force=true' : ''}`, {
         headers: { Authorization: `Bearer ${activeToken}` },
@@ -148,6 +152,86 @@ export default function App() {
     }
   };
 
+  const fetchLiveTrade2 = async () => {
+    if (!token || !activeTarget) return;
+    setLiveLoading(true);
+    setLiveStatus(null);
+    try {
+      const leagueParam = encodeURIComponent(meta.league || 'Conquerors of Wraeclast');
+      const res = await fetch(
+        `${API_URL}/api/rates/live?target=${activeTarget.id}&league=${leagueParam}&force=true`,
+        { headers: { Authorization: `Bearer ${token}` } }
+      );
+      if (res.status === 401) {
+        handleLogout('Session expired. Please enter your PIN.');
+        return;
+      }
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data.detail || `HTTP ${res.status}`);
+      }
+
+      if (data.status === 'cloudflare_blocked') {
+        setLiveStatus({
+          type: 'err',
+          text: data.message || 'Cloudflare blocked Render (HTTP 403). We should switch to Option 2 (1-tap Trade links).',
+        });
+        return;
+      }
+
+      if (data.status === 'error') {
+        const errList = Object.entries(data.errors || {})
+          .map(([k, v]) => `${k}: ${v}`)
+          .join(', ');
+        setLiveStatus({
+          type: 'err',
+          text: `No live Trade2 prices returned (${errList || 'unknown error'}).`,
+        });
+        return;
+      }
+
+      // Merge live two-way Buy/Sell prices into the currently selected target
+      setTargets((prev) =>
+        prev.map((t) => {
+          if (t.id !== activeTarget.id) return t;
+          const nextPrices = { ...t.prices };
+          for (const base of BASE_CURRENCIES) {
+            const p = data.prices?.[base];
+            if (p) {
+              nextPrices[base] = {
+                buy: p.buy ?? t.prices[base].buy,
+                sell: p.sell ?? t.prices[base].sell,
+              };
+            }
+          }
+          return { ...t, prices: nextPrices };
+        })
+      );
+
+      if (data.status === 'partial') {
+        const errList = Object.entries(data.errors || {})
+          .map(([k, v]) => `${k}: ${v}`)
+          .join(', ');
+        setLiveStatus({
+          type: 'warn',
+          text: `Partial live Trade2 update for ${activeTarget.name} (${data.updatedAt}). Skipped: ${errList}`,
+        });
+      } else {
+        setLiveStatus({
+          type: 'ok',
+          text: `Live 2-way Trade2 Buy/Sell loaded for ${activeTarget.name} (${data.updatedAt})`,
+        });
+      }
+    } catch (err) {
+      setLiveStatus({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Failed to query Trade2',
+      });
+    } finally {
+      setLiveLoading(false);
+    }
+  };
+
   useEffect(() => {
     if (token) {
       fetchRates(false, token);
@@ -159,6 +243,7 @@ export default function App() {
   useEffect(() => {
     if (activeTarget) {
       setGoldPerOrbStep(activeTarget.defaultGoldPerStep);
+      setLiveStatus(null);
     }
   }, [activeTarget?.id]);
 
@@ -296,7 +381,6 @@ export default function App() {
     return results.sort((a, b) => b.profitInExalted - a.profitInExalted);
   }, [activeTarget, crossRates, quantity, targetRoi, goldPerOrbStep]);
 
-  // PIN Lock Screen
   if (!token) {
     return (
       <div className="min-h-screen max-w-md mx-auto p-6 flex flex-col justify-center">
@@ -347,7 +431,7 @@ export default function App() {
           <h1 className="text-xl font-bold text-amber-400">PoE 2 Flip Finder</h1>
           <p className="text-xs text-slate-400">
             {meta.league || 'Loading...'}{' '}
-            {meta.source ? `• Live (${meta.source})` : ''}
+            {meta.source ? `• ${meta.source}` : ''}
             {meta.updatedAt ? ` • ${meta.updatedAt}` : ''}
           </p>
         </div>
@@ -370,7 +454,7 @@ export default function App() {
 
       {loading && (
         <div className="p-6 text-center rounded-xl bg-slate-900 text-sm text-slate-300">
-          Waking up server & fetching live rates...
+          Waking up server & fetching baseline rates...
         </div>
       )}
 
@@ -382,6 +466,7 @@ export default function App() {
 
       {!loading && !error && activeTarget && crossRates && (
         <>
+          {/* Currency Selector */}
           <div className="flex gap-2 overflow-x-auto pb-1">
             {targets.map((t) => (
               <button
@@ -398,6 +483,49 @@ export default function App() {
             ))}
           </div>
 
+          {/* Live Trade2 2-Way Fetch Button */}
+          <button
+            onClick={fetchLiveTrade2}
+            disabled={liveLoading}
+            className="w-full py-2.5 px-4 rounded-xl bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white text-xs font-bold active:scale-95 transition"
+          >
+            {liveLoading
+              ? `Querying live Trade2 Buy/Sell for ${activeTarget.name} (~7s)...`
+              : `⚡ Pull Live Buy/Sell (Trade2) for ${activeTarget.name}`}
+          </button>
+
+          {liveStatus && (
+            <div
+              className={`p-3 rounded-xl border text-xs ${
+                liveStatus.type === 'ok'
+                  ? 'bg-emerald-950/50 border-emerald-700 text-emerald-200'
+                  : liveStatus.type === 'warn'
+                  ? 'bg-amber-950/50 border-amber-700 text-amber-200'
+                  : 'bg-red-950/60 border-red-800 text-red-200'
+              }`}
+            >
+              {liveStatus.text}
+            </div>
+          )}
+
+          {/* Current Buy vs Sell Readout */}
+          <div className="grid grid-cols-3 gap-2 text-center">
+            {BASE_CURRENCIES.map((base) => (
+              <div key={base} className="p-2.5 rounded-xl bg-slate-900 border border-slate-800">
+                <div className="text-[10px] uppercase tracking-wider text-slate-400">
+                  In {LABELS[base]}
+                </div>
+                <div className="text-xs font-semibold text-slate-100 mt-1">
+                  Buy: {activeTarget.prices[base].buy}
+                </div>
+                <div className="text-xs font-semibold text-amber-300">
+                  Sell: {activeTarget.prices[base].sell}
+                </div>
+              </div>
+            ))}
+          </div>
+
+          {/* Quantity, Target ROI, Gold Fee */}
           <div className="grid grid-cols-3 gap-2 bg-slate-900 p-3 rounded-2xl border border-slate-800">
             <div>
               <label className="block text-[11px] text-slate-400 mb-1">Qty Orbs</label>
@@ -435,7 +563,7 @@ export default function App() {
             onClick={() => setShowEditor(!showEditor)}
             className="w-full py-2 px-3 rounded-xl bg-slate-900 border border-slate-800 text-xs font-medium text-amber-300 flex justify-between items-center"
           >
-            <span>Override Live Prices (Optional)</span>
+            <span>Override Prices Manually (Optional)</span>
             <span>{showEditor ? '▲ Hide' : '▼ Edit'}</span>
           </button>
 
