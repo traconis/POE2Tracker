@@ -1,8 +1,6 @@
-import asyncio
 import hashlib
 import hmac
 import os
-import statistics
 import time
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
@@ -27,18 +25,11 @@ HEADERS = {
     "Accept": "application/json",
 }
 
-TRADE_HEADERS = {
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-    "Accept": "application/json",
-    "Content-Type": "application/json",
-    "Origin": "https://www.pathofexile.com",
-    "Referer": "https://www.pathofexile.com/trade2/exchange/poe2/",
-}
-
 TOKEN_TTL_SECONDS = 60 * 60 * 24 * 30  # 30 days
 CACHE_TTL_SECONDS = 120
+WHITE_CACHE_TTL_SECONDS = 300
 _cache: Dict[str, Any] = {"timestamp": 0, "data": None}
-_live_cache: Dict[str, Dict[str, Any]] = {}
+_white_cache: Dict[str, Any] = {"timestamp": 0, "data": None}
 
 
 class LoginRequest(BaseModel):
@@ -100,24 +91,41 @@ ALIASES = {
     "regal": {"regal", "regal-orb", "regal orb"},
 }
 
-# Official pathofexile.com/trade2/exchange tags
-TRADE_TAGS = {
-    "exalted": "exalted",
-    "chaos": "chaos",
-    "vaal": "vaal",
-    "annulment": "annul",
-    "divine": "divine",
-    "chance": "chance",
-    "alchemy": "alch",
-    "regal": "regal",
-}
-
 TARGET_META = [
     ("annulment", "Orb of Annulment", 150),
     ("divine", "Divine Orb", 250),
     ("chance", "Orb of Chance", 100),
     ("alchemy", "Orb of Alchemy", 50),
     ("regal", "Regal Orb", 50),
+]
+
+# Easy-to-expand category registry for white (Normal) base items.
+# Add "amulets", "rings", "armours", etc. here later!
+WHITE_BASE_CATEGORIES: List[Dict[str, Any]] = [
+    {
+        "id": "belts",
+        "name": "Belts",
+        "uniqueType": "UniqueAccessory",
+        "suffix": " belt",
+        "bases": {
+            "heavy belt",
+            "utility belt",
+            "fine belt",
+            "double belt",
+            "ornate belt",
+            "plate belt",
+            "wide belt",
+            "long belt",
+            "mail belt",
+            "linen belt",
+            "rawhide belt",
+            "stalking belt",
+            "forking belt",
+            "invoking belt",
+            "sinew belt",
+            "loaded belt",
+        },
+    }
 ]
 
 
@@ -205,22 +213,26 @@ async def fetch_poe2scout_pairs(
     return league_name, pair_rates
 
 
-async def fetch_poeninja_values(
+async def resolve_poeninja_league(
     client: httpx.AsyncClient, preferred_league: str
-) -> Tuple[str, Dict[str, float]]:
+) -> str:
     leagues_res = await client.get("https://poe.ninja/poe2/api/economy/leagues")
     leagues_res.raise_for_status()
     leagues = leagues_res.json()
-
-    league_id = preferred_league
     if isinstance(leagues, list) and leagues:
         ids = [
             (l.get("id") or l.get("name") or str(l)) if isinstance(l, dict) else str(l)
             for l in leagues
         ]
         match = next((n for n in ids if preferred_league.lower() in n.lower()), None)
-        league_id = match or ids[0]
+        return match or ids[0]
+    return preferred_league
 
+
+async def fetch_poeninja_values(
+    client: httpx.AsyncClient, preferred_league: str
+) -> Tuple[str, Dict[str, float]]:
+    league_id = await resolve_poeninja_league(client, preferred_league)
     encoded = quote(league_id, safe="")
     res = await client.get(
         f"https://poe.ninja/poe2/api/economy/exchange/current/overview?league={encoded}&type=Currency"
@@ -266,77 +278,37 @@ def get_pair_rate(
     return None
 
 
-async def query_trade2_pair(
-    client: httpx.AsyncClient,
-    league: str,
-    have_tag: str,
-    want_tag: str,
-    invert: bool = False,
-) -> Tuple[Optional[float], Optional[str], int]:
-    """
-    Query pathofexile.com/api/trade2/exchange/poe2/{league}.
-    Returns (median_unit_price, error_message, listings_count).
-    - invert=False (BUY):  returns `have` cost per 1 `want` (e.g., Exalted per 1 Annul)
-    - invert=True  (SELL): returns `want` received per 1 `have` (e.g., Exalted per 1 Annul)
-    """
-    encoded_league = quote(league, safe="")
-    url = f"https://www.pathofexile.com/api/trade2/exchange/poe2/{encoded_league}"
-    payload = {
-        "query": {
-            "status": {"option": "online"},
-            "have": [have_tag],
-            "want": [want_tag],
-        },
-        "sort": {"have": "asc"},
-        "engine": "new",
-    }
+def line_to_exalted(
+    line: Dict[str, Any],
+    ninja_vals: Dict[str, float],
+    primary_currency: Optional[str],
+) -> float:
+    """Convert a poe.ninja stash overview line into Exalted Orbs."""
+    ex_direct = line.get("exaltedValue")
+    if ex_direct is not None and float(ex_direct) > 0:
+        return float(ex_direct)
 
-    res = await client.post(url, json=payload)
+    div_val = line.get("divineValue")
+    if div_val is not None and float(div_val) > 0 and "divine" in ninja_vals and "exalted" in ninja_vals:
+        return float(div_val) * (ninja_vals["divine"] / ninja_vals["exalted"])
 
-    if res.status_code == 403:
-        return None, "cloudflare_403", 0
-    if res.status_code == 429:
-        retry_after = float(res.headers.get("Retry-After", "5"))
-        return None, f"rate_limited_429 (retry in {int(retry_after)}s)", 0
-    if res.status_code != 200:
-        return None, f"http_{res.status_code}", 0
+    chaos_val = line.get("chaosValue")
+    if chaos_val is not None and float(chaos_val) > 0 and "chaos" in ninja_vals and "exalted" in ninja_vals:
+        return float(chaos_val) * (ninja_vals["chaos"] / ninja_vals["exalted"])
 
-    data = res.json()
-    raw_results = data.get("result")
-    if not isinstance(raw_results, dict) or not raw_results:
-        return None, "no_listings", 0
+    prim_val = line.get("primaryValue")
+    if prim_val is not None and float(prim_val) > 0:
+        if primary_currency == "exalted":
+            return float(prim_val)
+        if primary_currency and primary_currency in ninja_vals and "exalted" in ninja_vals:
+            return float(prim_val) * (ninja_vals[primary_currency] / ninja_vals["exalted"])
 
-    ratios: List[float] = []
-    for entry in raw_results.values():
-        if not isinstance(entry, dict):
-            continue
-        listing = entry.get("listing") or {}
-        offers = listing.get("offers") or []
-        for offer in offers:
-            exch = offer.get("exchange") or {}
-            item = offer.get("item") or {}
-            exch_amt = exch.get("amount")
-            item_amt = item.get("amount")
-            if exch_amt and item_amt and float(exch_amt) > 0 and float(item_amt) > 0:
-                if invert:
-                    # We HAVE target, WANT base -> base received per 1 target
-                    ratios.append(float(item_amt) / float(exch_amt))
-                else:
-                    # We HAVE base, WANT target -> base paid per 1 target
-                    ratios.append(float(exch_amt) / float(item_amt))
-                break
+    return 0.0
 
-    if not ratios:
-        return None, "no_parseable_offers", 0
 
-    # Skip top 3 listings to filter out price-fixers / AFK bait when enough listings exist
-    if invert:
-        ratios.sort(reverse=True)  # highest return first
-    else:
-        ratios.sort()  # lowest cost first
-
-    sample = ratios[3:10] if len(ratios) >= 8 else ratios[:7]
-    return round_rate(statistics.median(sample)), None, len(ratios)
+def matches_category(name: str, cat: Dict[str, Any]) -> bool:
+    low = name.strip().lower()
+    return low in cat["bases"] or low.endswith(cat["suffix"])
 
 
 @app.get("/")
@@ -431,87 +403,184 @@ async def get_currency_rates(
     return {"cached": False, **payload}
 
 
-@app.get("/api/rates/live", dependencies=[Depends(require_auth)])
-async def get_live_trade2_rates(
-    target: str = "annulment",
+@app.get("/api/white-items", dependencies=[Depends(require_auth)])
+async def get_white_items(
     league: str = "Conquerors of Wraeclast",
+    min_exalted: float = 3.0,
+    limit_per_category: int = 2,
     force: bool = False,
 ):
     """
-    Fetch real, separate BUY and SELL prices for ONE target currency across
-    Exalted, Chaos, and Vaal directly from pathofexile.com/api/trade2/exchange.
+    Return the top white (Normal rarity) base items worth picking up and selling
+    per category (starting with Belts), filtered to items worth >= min_exalted.
     """
-    if target not in TRADE_TAGS or target in ("exalted", "chaos", "vaal"):
-        raise HTTPException(status_code=400, detail=f"Unsupported target currency: {target}")
-
-    cache_key = f"{league}:{target}"
     now = time.time()
-    cached_entry = _live_cache.get(cache_key)
-    if not force and cached_entry and (now - cached_entry["timestamp"] < 60):
-        return {"cached": True, **cached_entry["data"]}
+    cache_key = f"{league}:{min_exalted}:{limit_per_category}"
+    if (
+        not force
+        and _white_cache["data"]
+        and _white_cache.get("key") == cache_key
+        and (now - _white_cache["timestamp"] < WHITE_CACHE_TTL_SECONDS)
+    ):
+        return {"cached": True, **_white_cache["data"]}
 
-    target_tag = TRADE_TAGS[target]
-    prices: Dict[str, Dict[str, Optional[float]]] = {}
-    errors: Dict[str, str] = {}
-    counts: Dict[str, Dict[str, int]] = {}
-
-    cookies = {}
-    poesessid = os.getenv("POESESSID", "").strip()
-    if poesessid:
-        cookies["POESESSID"] = poesessid
-
-    async with httpx.AsyncClient(
-        headers=TRADE_HEADERS, cookies=cookies, timeout=15.0, follow_redirects=True
-    ) as client:
-        for base in ("exalted", "chaos", "vaal"):
-            base_tag = TRADE_TAGS[base]
-
-            # 1) BUY target using base (have=base, want=target)
-            buy_price, buy_err, buy_cnt = await query_trade2_pair(
-                client, league, have_tag=base_tag, want_tag=target_tag, invert=False
+    async with httpx.AsyncClient(headers=HEADERS, timeout=15.0, follow_redirects=True) as client:
+        try:
+            ninja_league, ninja_vals = await fetch_poeninja_values(client, league)
+        except Exception as e:
+            raise HTTPException(
+                status_code=502, detail=f"Failed to fetch poe.ninja currency rates: {str(e)}"
             )
-            if buy_err == "cloudflare_403":
-                return {
-                    "status": "cloudflare_blocked",
-                    "target": target,
-                    "message": "Cloudflare blocked Render's IP (HTTP 403) on pathofexile.com.",
-                }
-            if buy_err:
-                errors[f"{base}_buy"] = buy_err
 
-            await asyncio.sleep(1.1)
+        encoded_league = quote(ninja_league, safe="")
 
-            # 2) SELL target to get base (have=target, want=base)
-            sell_price, sell_err, sell_cnt = await query_trade2_pair(
-                client, league, have_tag=target_tag, want_tag=base_tag, invert=True
+        # 1) Fetch BaseType overview from poe.ninja
+        base_lines: List[Dict[str, Any]] = []
+        base_primary: Optional[str] = None
+        try:
+            base_res = await client.get(
+                f"https://poe.ninja/poe2/api/economy/stash/current/item/overview?league={encoded_league}&type=BaseType"
             )
-            if sell_err == "cloudflare_403":
-                return {
-                    "status": "cloudflare_blocked",
-                    "target": target,
-                    "message": "Cloudflare blocked Render's IP (HTTP 403) on pathofexile.com.",
-                }
-            if sell_err:
-                errors[f"{base}_sell"] = sell_err
+            if base_res.status_code == 200:
+                base_data = base_res.json()
+                base_lines = base_data.get("lines") or []
+                base_primary = normalize_currency((base_data.get("core") or {}).get("primary"))
+        except Exception:
+            pass
 
-            prices[base] = {"buy": buy_price, "sell": sell_price}
-            counts[base] = {"buy": buy_cnt, "sell": sell_cnt}
-            await asyncio.sleep(1.1)
+        # 2) Fetch Unique overviews per category to identify high-value Chance Orb targets
+        unique_types_needed = {c["uniqueType"] for c in WHITE_BASE_CATEGORIES if c.get("uniqueType")}
+        uniques_by_base: Dict[str, Dict[str, Any]] = {}
 
-    has_any = any(
-        (p["buy"] is not None or p["sell"] is not None) for p in prices.values()
+        for u_type in unique_types_needed:
+            try:
+                u_res = await client.get(
+                    f"https://poe.ninja/poe2/api/economy/stash/current/item/overview?league={encoded_league}&type={u_type}"
+                )
+                if u_res.status_code != 200:
+                    continue
+                u_data = u_res.json()
+                u_primary = normalize_currency((u_data.get("core") or {}).get("primary"))
+                for line in u_data.get("lines") or []:
+                    if not isinstance(line, dict):
+                        continue
+                    b_type = (line.get("baseType") or "").strip()
+                    u_name = (line.get("name") or "").strip()
+                    if not b_type or not u_name:
+                        continue
+                    ex_val = line_to_exalted(line, ninja_vals, u_primary)
+                    div_val = float(line.get("divineValue") or 0)
+                    if div_val == 0 and ex_val > 0 and "divine" in ninja_vals and "exalted" in ninja_vals:
+                        div_val = ex_val / (ninja_vals["divine"] / ninja_vals["exalted"])
+
+                    key = b_type.lower()
+                    existing = uniques_by_base.get(key)
+                    if not existing or ex_val > existing["exaltedValue"]:
+                        uniques_by_base[key] = {
+                            "uniqueName": u_name,
+                            "baseType": b_type,
+                            "exaltedValue": round(ex_val, 1),
+                            "divineValue": round(div_val, 2),
+                        }
+            except Exception:
+                pass
+
+    ex_per_div = (
+        (ninja_vals["divine"] / ninja_vals["exalted"])
+        if ("divine" in ninja_vals and "exalted" in ninja_vals and ninja_vals["exalted"] > 0)
+        else 0.0
     )
+
+    categories_out: List[Dict[str, Any]] = []
+    for cat in WHITE_BASE_CATEGORIES:
+        # Group best plain (uninfluenced) base entry per base name
+        best_per_base: Dict[str, Dict[str, Any]] = {}
+
+        for line in base_lines:
+            if not isinstance(line, dict):
+                continue
+            name = (line.get("baseType") or line.get("name") or "").strip()
+            if not name or not matches_category(name, cat):
+                continue
+            # Skip influenced / special variant bases when looking for plain white items
+            if line.get("variant"):
+                continue
+
+            ex_val = line_to_exalted(line, ninja_vals, base_primary)
+            if ex_val < min_exalted:
+                continue
+
+            key = name.lower()
+            ilvl = line.get("levelRequired") or line.get("itemLevel")
+            count = line.get("listingCount") or line.get("count") or 0
+            chance_info = uniques_by_base.get(key)
+
+            candidate = {
+                "name": name,
+                "exaltedValue": round(ex_val, 1),
+                "divineValue": round(ex_val / ex_per_div, 2) if ex_per_div > 0 else 0.0,
+                "ilvl": ilvl,
+                "listings": count,
+                "priceSource": "poe.ninja BaseType",
+                "chanceTarget": chance_info["uniqueName"] if chance_info else None,
+                "chanceTargetDiv": chance_info["divineValue"] if chance_info else None,
+                "tradeUrl": f"https://www.pathofexile.com/trade2/search/poe2/{quote(ninja_league, safe='')}",
+            }
+
+            if key not in best_per_base or candidate["exaltedValue"] > best_per_base[key]["exaltedValue"]:
+                best_per_base[key] = candidate
+
+        ranked = sorted(best_per_base.values(), key=lambda x: x["exaltedValue"], reverse=True)
+
+        # Fallback: if poe.ninja doesn't publish BaseType prices for this category yet,
+        # surface the top Chance Orb base hints from high-value Uniques (clearly labeled).
+        mode = "direct_base_prices"
+        if not ranked:
+            mode = "chance_target_hints"
+            hint_candidates = []
+            for key, u_info in uniques_by_base.items():
+                if not matches_category(u_info["baseType"], cat):
+                    continue
+                # Only suggest bases whose top unique is worth at least ~1 Divine (worth chancing)
+                if u_info["divineValue"] < 1.0:
+                    continue
+                hint_candidates.append(
+                    {
+                        "name": u_info["baseType"],
+                        "exaltedValue": None,
+                        "divineValue": None,
+                        "ilvl": None,
+                        "listings": None,
+                        "priceSource": "Chance Target Hint",
+                        "chanceTarget": u_info["uniqueName"],
+                        "chanceTargetDiv": u_info["divineValue"],
+                        "tradeUrl": f"https://www.pathofexile.com/trade2/search/poe2/{quote(ninja_league, safe='')}",
+                    }
+                )
+            ranked = sorted(
+                hint_candidates,
+                key=lambda x: x["chanceTargetDiv"] or 0,
+                reverse=True,
+            )
+
+        categories_out.append(
+            {
+                "id": cat["id"],
+                "name": cat["name"],
+                "mode": mode,
+                "items": ranked[: max(1, limit_per_category)],
+            }
+        )
+
     payload = {
-        "status": "ok" if (has_any and not errors) else ("partial" if has_any else "error"),
-        "target": target,
-        "league": league,
+        "league": ninja_league,
+        "minExalted": min_exalted,
+        "limitPerCategory": limit_per_category,
         "updatedAt": datetime.now(timezone.utc).strftime("%H:%M:%S UTC"),
-        "prices": prices,
-        "counts": counts,
-        "errors": errors,
+        "categories": categories_out,
     }
 
-    if has_any:
-        _live_cache[cache_key] = {"timestamp": now, "data": payload}
-
+    _white_cache["key"] = cache_key
+    _white_cache["timestamp"] = now
+    _white_cache["data"] = payload
     return {"cached": False, **payload}
