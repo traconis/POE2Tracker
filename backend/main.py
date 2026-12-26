@@ -100,12 +100,12 @@ TARGET_META = [
 ]
 
 # Easy-to-expand category registry for white (Normal) base items.
-# Add "amulets", "rings", "armours", etc. here later!
+# PoE 2 poe.ninja item types are plural: UniqueAccessories, UniqueArmours, UniqueWeapons, etc.
 WHITE_BASE_CATEGORIES: List[Dict[str, Any]] = [
     {
         "id": "belts",
         "name": "Belts",
-        "uniqueType": "UniqueAccessory",
+        "uniqueType": "UniqueAccessories",
         "suffix": " belt",
         "bases": {
             "heavy belt",
@@ -231,7 +231,7 @@ async def resolve_poeninja_league(
 
 async def fetch_poeninja_values(
     client: httpx.AsyncClient, preferred_league: str
-) -> Tuple[str, Dict[str, float]]:
+) -> Tuple[str, Optional[str], Dict[str, float]]:
     league_id = await resolve_poeninja_league(client, preferred_league)
     encoded = quote(league_id, safe="")
     res = await client.get(
@@ -260,7 +260,7 @@ async def fetch_poeninja_values(
         if norm and val and float(val) > 0:
             values[norm] = float(val)
 
-    return league_id, values
+    return league_id, primary, values
 
 
 def get_pair_rate(
@@ -283,10 +283,18 @@ def line_to_exalted(
     ninja_vals: Dict[str, float],
     primary_currency: Optional[str],
 ) -> float:
-    """Convert a poe.ninja stash overview line into Exalted Orbs."""
+    """Convert a poe.ninja PoE 2 item overview line (primaryValue) into Exalted Orbs."""
     ex_direct = line.get("exaltedValue")
     if ex_direct is not None and float(ex_direct) > 0:
         return float(ex_direct)
+
+    prim_val = line.get("primaryValue")
+    if prim_val is not None and float(prim_val) > 0:
+        if primary_currency == "exalted":
+            return float(prim_val)
+        if primary_currency and primary_currency in ninja_vals and "exalted" in ninja_vals:
+            return float(prim_val) * (ninja_vals[primary_currency] / ninja_vals["exalted"])
+        return float(prim_val)
 
     div_val = line.get("divineValue")
     if div_val is not None and float(div_val) > 0 and "divine" in ninja_vals and "exalted" in ninja_vals:
@@ -295,13 +303,6 @@ def line_to_exalted(
     chaos_val = line.get("chaosValue")
     if chaos_val is not None and float(chaos_val) > 0 and "chaos" in ninja_vals and "exalted" in ninja_vals:
         return float(chaos_val) * (ninja_vals["chaos"] / ninja_vals["exalted"])
-
-    prim_val = line.get("primaryValue")
-    if prim_val is not None and float(prim_val) > 0:
-        if primary_currency == "exalted":
-            return float(prim_val)
-        if primary_currency and primary_currency in ninja_vals and "exalted" in ninja_vals:
-            return float(prim_val) * (ninja_vals[primary_currency] / ninja_vals["exalted"])
 
     return 0.0
 
@@ -346,7 +347,7 @@ async def get_currency_rates(
             pass
 
         try:
-            ninja_league, ninja_vals = await fetch_poeninja_values(client, league)
+            ninja_league, _, ninja_vals = await fetch_poeninja_values(client, league)
             if ninja_vals:
                 sources_used.append("poe.ninja")
                 if not scout_pairs:
@@ -411,8 +412,8 @@ async def get_white_items(
     force: bool = False,
 ):
     """
-    Return the top white (Normal rarity) base items worth picking up and selling
-    per category (starting with Belts), filtered to items worth >= min_exalted.
+    Return the top white (Normal rarity) base items worth picking up per category
+    based on live poe.ninja PoE 2 Unique item prices (Chance Orb targets).
     """
     now = time.time()
     cache_key = f"{league}:{min_exalted}:{limit_per_category}"
@@ -426,52 +427,50 @@ async def get_white_items(
 
     async with httpx.AsyncClient(headers=HEADERS, timeout=15.0, follow_redirects=True) as client:
         try:
-            ninja_league, ninja_vals = await fetch_poeninja_values(client, league)
+            ninja_league, exchange_primary, ninja_vals = await fetch_poeninja_values(client, league)
         except Exception as e:
             raise HTTPException(
                 status_code=502, detail=f"Failed to fetch poe.ninja currency rates: {str(e)}"
             )
 
         encoded_league = quote(ninja_league, safe="")
+        ex_per_div = (
+            (ninja_vals["divine"] / ninja_vals["exalted"])
+            if ("divine" in ninja_vals and "exalted" in ninja_vals and ninja_vals["exalted"] > 0)
+            else 0.0
+        )
 
-        # 1) Fetch BaseType overview from poe.ninja
-        base_lines: List[Dict[str, Any]] = []
-        base_primary: Optional[str] = None
-        try:
-            base_res = await client.get(
-                f"https://poe.ninja/poe2/api/economy/stash/current/item/overview?league={encoded_league}&type=BaseType"
-            )
-            if base_res.status_code == 200:
-                base_data = base_res.json()
-                base_lines = base_data.get("lines") or []
-                base_primary = normalize_currency((base_data.get("core") or {}).get("primary"))
-        except Exception:
-            pass
-
-        # 2) Fetch Unique overviews per category to identify high-value Chance Orb targets
         unique_types_needed = {c["uniqueType"] for c in WHITE_BASE_CATEGORIES if c.get("uniqueType")}
         uniques_by_base: Dict[str, Dict[str, Any]] = {}
+        upstream_errors: List[str] = []
 
         for u_type in unique_types_needed:
+            url = (
+                f"https://poe.ninja/poe2/api/economy/stash/current/item/overview"
+                f"?league={encoded_league}&type={u_type}"
+            )
             try:
-                u_res = await client.get(
-                    f"https://poe.ninja/poe2/api/economy/stash/current/item/overview?league={encoded_league}&type={u_type}"
-                )
+                u_res = await client.get(url)
                 if u_res.status_code != 200:
+                    upstream_errors.append(f"{u_type}: HTTP {u_res.status_code}")
                     continue
                 u_data = u_res.json()
-                u_primary = normalize_currency((u_data.get("core") or {}).get("primary"))
+                u_primary = (
+                    normalize_currency((u_data.get("core") or {}).get("primary"))
+                    or exchange_primary
+                )
                 for line in u_data.get("lines") or []:
                     if not isinstance(line, dict):
+                        continue
+                    if line.get("corrupted"):
                         continue
                     b_type = (line.get("baseType") or "").strip()
                     u_name = (line.get("name") or "").strip()
                     if not b_type or not u_name:
                         continue
+
                     ex_val = line_to_exalted(line, ninja_vals, u_primary)
-                    div_val = float(line.get("divineValue") or 0)
-                    if div_val == 0 and ex_val > 0 and "divine" in ninja_vals and "exalted" in ninja_vals:
-                        div_val = ex_val / (ninja_vals["divine"] / ninja_vals["exalted"])
+                    div_val = (ex_val / ex_per_div) if ex_per_div > 0 else 0.0
 
                     key = b_type.lower()
                     existing = uniques_by_base.get(key)
@@ -481,93 +480,54 @@ async def get_white_items(
                             "baseType": b_type,
                             "exaltedValue": round(ex_val, 1),
                             "divineValue": round(div_val, 2),
+                            "listings": line.get("listingCount") or line.get("count"),
                         }
-            except Exception:
-                pass
+            except Exception as e:
+                upstream_errors.append(f"{u_type}: {str(e)}")
 
-    ex_per_div = (
-        (ninja_vals["divine"] / ninja_vals["exalted"])
-        if ("divine" in ninja_vals and "exalted" in ninja_vals and ninja_vals["exalted"] > 0)
-        else 0.0
-    )
+    if not uniques_by_base and upstream_errors:
+        raise HTTPException(
+            status_code=502,
+            detail=f"poe.ninja item lookup failed ({', '.join(upstream_errors)})",
+        )
+
+    # A white base is typically worth chancing/selling (>= min_exalted) when its
+    # top unique outcome is worth significantly more than the base threshold.
+    min_unique_ex = max(min_exalted * 10.0, 30.0)
 
     categories_out: List[Dict[str, Any]] = []
     for cat in WHITE_BASE_CATEGORIES:
-        # Group best plain (uninfluenced) base entry per base name
-        best_per_base: Dict[str, Dict[str, Any]] = {}
-
-        for line in base_lines:
-            if not isinstance(line, dict):
+        hint_candidates = []
+        for u_info in uniques_by_base.values():
+            if not matches_category(u_info["baseType"], cat):
                 continue
-            name = (line.get("baseType") or line.get("name") or "").strip()
-            if not name or not matches_category(name, cat):
+            if u_info["exaltedValue"] < min_unique_ex:
                 continue
-            # Skip influenced / special variant bases when looking for plain white items
-            if line.get("variant"):
-                continue
-
-            ex_val = line_to_exalted(line, ninja_vals, base_primary)
-            if ex_val < min_exalted:
-                continue
-
-            key = name.lower()
-            ilvl = line.get("levelRequired") or line.get("itemLevel")
-            count = line.get("listingCount") or line.get("count") or 0
-            chance_info = uniques_by_base.get(key)
-
-            candidate = {
-                "name": name,
-                "exaltedValue": round(ex_val, 1),
-                "divineValue": round(ex_val / ex_per_div, 2) if ex_per_div > 0 else 0.0,
-                "ilvl": ilvl,
-                "listings": count,
-                "priceSource": "poe.ninja BaseType",
-                "chanceTarget": chance_info["uniqueName"] if chance_info else None,
-                "chanceTargetDiv": chance_info["divineValue"] if chance_info else None,
-                "tradeUrl": f"https://www.pathofexile.com/trade2/search/poe2/{quote(ninja_league, safe='')}",
-            }
-
-            if key not in best_per_base or candidate["exaltedValue"] > best_per_base[key]["exaltedValue"]:
-                best_per_base[key] = candidate
-
-        ranked = sorted(best_per_base.values(), key=lambda x: x["exaltedValue"], reverse=True)
-
-        # Fallback: if poe.ninja doesn't publish BaseType prices for this category yet,
-        # surface the top Chance Orb base hints from high-value Uniques (clearly labeled).
-        mode = "direct_base_prices"
-        if not ranked:
-            mode = "chance_target_hints"
-            hint_candidates = []
-            for key, u_info in uniques_by_base.items():
-                if not matches_category(u_info["baseType"], cat):
-                    continue
-                # Only suggest bases whose top unique is worth at least ~1 Divine (worth chancing)
-                if u_info["divineValue"] < 1.0:
-                    continue
-                hint_candidates.append(
-                    {
-                        "name": u_info["baseType"],
-                        "exaltedValue": None,
-                        "divineValue": None,
-                        "ilvl": None,
-                        "listings": None,
-                        "priceSource": "Chance Target Hint",
-                        "chanceTarget": u_info["uniqueName"],
-                        "chanceTargetDiv": u_info["divineValue"],
-                        "tradeUrl": f"https://www.pathofexile.com/trade2/search/poe2/{quote(ninja_league, safe='')}",
-                    }
-                )
-            ranked = sorted(
-                hint_candidates,
-                key=lambda x: x["chanceTargetDiv"] or 0,
-                reverse=True,
+            hint_candidates.append(
+                {
+                    "name": u_info["baseType"],
+                    "exaltedValue": None,
+                    "divineValue": None,
+                    "ilvl": None,
+                    "listings": u_info["listings"],
+                    "priceSource": f"poe.ninja {cat['uniqueType']} (Chance Target)",
+                    "chanceTarget": u_info["uniqueName"],
+                    "chanceTargetDiv": u_info["divineValue"],
+                    "tradeUrl": f"https://www.pathofexile.com/trade2/search/poe2/{quote(ninja_league, safe='')}",
+                }
             )
+
+        ranked = sorted(
+            hint_candidates,
+            key=lambda x: x["chanceTargetDiv"] or 0,
+            reverse=True,
+        )
 
         categories_out.append(
             {
                 "id": cat["id"],
                 "name": cat["name"],
-                "mode": mode,
+                "mode": "chance_target_hints",
                 "items": ranked[: max(1, limit_per_category)],
             }
         )
