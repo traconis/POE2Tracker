@@ -1,7 +1,7 @@
 import { FormEvent, useEffect, useMemo, useState } from 'react';
 
-type BaseCurrency = 'exalted' | 'chaos' | 'vaal';
-type ActiveTab = 'currency' | 'white';
+type BaseCurrency = 'exalted' | 'chaos' | 'vaal' | 'divine';
+type TabMode = 'flips' | 'whites';
 
 interface BuySell {
   buy: number;
@@ -9,9 +9,12 @@ interface BuySell {
 }
 
 interface CrossRates {
+  divineInExalted: BuySell;
+  divineInChaos: BuySell;
+  divineInVaal: BuySell;
   chaosInExalted: BuySell;
-  vaalInExalted: BuySell;
   chaosInVaal: BuySell;
+  vaalInExalted: BuySell;
 }
 
 interface TargetCurrency {
@@ -42,51 +45,233 @@ interface RouteResult {
 
 interface WhiteBaseItem {
   name: string;
-  exaltedValue: number | null;
-  divineValue: number | null;
-  ilvl: number | null;
-  listings: number | null;
-  priceSource: string;
-  chanceTarget: string | null;
-  chanceTargetDiv: number | null;
-  tradeUrl: string;
+  category?: string;
+  exaltedValue?: number;
+  itemLevel?: number | null;
+  chanceTarget?: string | null;
+  tradeUrl?: string | null;
 }
 
 interface WhiteBaseCategory {
-  id: string;
-  name: string;
-  mode: 'direct_base_prices' | 'chance_target_hints';
+  category: string;
   items: WhiteBaseItem[];
 }
 
 const API_URL = import.meta.env.VITE_API_URL || 'https://poe2tracker.onrender.com';
 const TOKEN_KEY = 'poe2tracker_token';
-const BASE_CURRENCIES: BaseCurrency[] = ['exalted', 'chaos', 'vaal'];
+const PRICES_STORAGE_KEY = 'poe2tracker_manual_prices_v2';
+
+const BASE_CURRENCIES: BaseCurrency[] = ['exalted', 'chaos', 'vaal', 'divine'];
 const LABELS: Record<BaseCurrency, string> = {
   exalted: 'Exalted',
   chaos: 'Chaos',
   vaal: 'Vaal',
+  divine: 'Divine',
 };
 
-function getConversionRate(from: BaseCurrency, to: BaseCurrency, cross: CrossRates): number {
-  if (from === to) return 1;
-  if (from === 'chaos' && to === 'exalted') return cross.chaosInExalted.sell;
-  if (from === 'exalted' && to === 'chaos') return 1 / Math.max(cross.chaosInExalted.buy, 0.0001);
-  if (from === 'vaal' && to === 'exalted') return cross.vaalInExalted.sell;
-  if (from === 'exalted' && to === 'vaal') return 1 / Math.max(cross.vaalInExalted.buy, 0.0001);
-  if (from === 'chaos' && to === 'vaal') return cross.chaosInVaal.sell;
-  if (from === 'vaal' && to === 'chaos') return 1 / Math.max(cross.chaosInVaal.buy, 0.0001);
-  return 1;
+const EPS = 1e-9;
+
+// Whole-orb rounding helpers:
+// Paying currency -> round UP (cannot pay a fraction of an orb)
+// Receiving currency -> round DOWN (cannot receive a fraction of an orb)
+function payWholeOrbs(exact: number): number {
+  if (!Number.isFinite(exact) || exact <= 0) return 0;
+  return Math.ceil(exact - EPS);
 }
 
+function receiveWholeOrbs(exact: number): number {
+  if (!Number.isFinite(exact) || exact <= 0) return 0;
+  return Math.floor(exact + EPS);
+}
+
+function round2(n: number): number {
+  return Math.round((Number.isFinite(n) ? n : 0) * 100) / 100;
+}
+
+function formatStepAmount(rounded: number, exact: number, dir: 'up' | 'down'): string {
+  const diff = Math.abs(rounded - exact);
+  if (diff > 0.005) {
+    return `${rounded} (exact ${exact.toFixed(2)} ${dir === 'up' ? '↑' : '↓'})`;
+  }
+  return `${rounded}`;
+}
+
+const DEFAULT_CROSS_RATES: CrossRates = {
+  divineInExalted: { buy: 312.8, sell: 322.0 },
+  divineInChaos: { buy: 25.1, sell: 25.85 },
+  divineInVaal: { buy: 66.0, sell: 69.0 },
+  chaosInExalted: { buy: 13.8, sell: 14.2 },
+  chaosInVaal: { buy: 2.7, sell: 2.78 },
+  vaalInExalted: { buy: 5.0, sell: 5.25 },
+};
+
+const DEFAULT_TARGETS: TargetCurrency[] = [
+  {
+    id: 'annulment',
+    name: 'Orb of Annulment',
+    defaultGoldPerStep: 150,
+    prices: {
+      exalted: { buy: 112.0, sell: 122.0 },
+      chaos: { buy: 9.5, sell: 9.85 },
+      vaal: { buy: 24.0, sell: 25.0 },
+      divine: { buy: 0.36, sell: 0.38 },
+    },
+  },
+  {
+    id: 'divine',
+    name: 'Divine Orb',
+    defaultGoldPerStep: 250,
+    prices: {
+      exalted: { buy: 312.8, sell: 322.0 },
+      chaos: { buy: 25.1, sell: 25.85 },
+      vaal: { buy: 66.0, sell: 69.0 },
+      divine: { buy: 1.0, sell: 1.0 },
+    },
+  },
+  {
+    id: 'chance',
+    name: 'Orb of Chance',
+    defaultGoldPerStep: 100,
+    prices: {
+      exalted: { buy: 10.0, sell: 11.0 },
+      chaos: { buy: 0.72, sell: 0.78 },
+      vaal: { buy: 2.0, sell: 2.15 },
+      divine: { buy: 0.03, sell: 0.04 },
+    },
+  },
+  {
+    id: 'alchemy',
+    name: 'Orb of Alchemy',
+    defaultGoldPerStep: 50,
+    prices: {
+      exalted: { buy: 1.0, sell: 1.1 },
+      chaos: { buy: 0.07, sell: 0.08 },
+      vaal: { buy: 0.2, sell: 0.22 },
+      divine: { buy: 0.0, sell: 0.0 },
+    },
+  },
+  {
+    id: 'regal',
+    name: 'Regal Orb',
+    defaultGoldPerStep: 50,
+    prices: {
+      exalted: { buy: 1.0, sell: 1.1 },
+      chaos: { buy: 0.07, sell: 0.08 },
+      vaal: { buy: 0.2, sell: 0.22 },
+      divine: { buy: 0.0, sell: 0.0 },
+    },
+  },
+];
+
+// How many `to` orbs you receive when selling 1 `from` orb (0 if rate missing)
+function getConversionRate(from: BaseCurrency, to: BaseCurrency, cross: CrossRates): number {
+  if (from === to) return 1;
+  if (from === 'divine' && to === 'exalted') return cross.divineInExalted.sell;
+  if (from === 'exalted' && to === 'divine')
+    return cross.divineInExalted.buy > 0 ? 1 / cross.divineInExalted.buy : 0;
+
+  if (from === 'divine' && to === 'chaos') return cross.divineInChaos.sell;
+  if (from === 'chaos' && to === 'divine')
+    return cross.divineInChaos.buy > 0 ? 1 / cross.divineInChaos.buy : 0;
+
+  if (from === 'divine' && to === 'vaal') return cross.divineInVaal.sell;
+  if (from === 'vaal' && to === 'divine')
+    return cross.divineInVaal.buy > 0 ? 1 / cross.divineInVaal.buy : 0;
+
+  if (from === 'chaos' && to === 'exalted') return cross.chaosInExalted.sell;
+  if (from === 'exalted' && to === 'chaos')
+    return cross.chaosInExalted.buy > 0 ? 1 / cross.chaosInExalted.buy : 0;
+
+  if (from === 'chaos' && to === 'vaal') return cross.chaosInVaal.sell;
+  if (from === 'vaal' && to === 'chaos')
+    return cross.chaosInVaal.buy > 0 ? 1 / cross.chaosInVaal.buy : 0;
+
+  if (from === 'vaal' && to === 'exalted') return cross.vaalInExalted.sell;
+  if (from === 'exalted' && to === 'vaal')
+    return cross.vaalInExalted.buy > 0 ? 1 / cross.vaalInExalted.buy : 0;
+
+  return 0;
+}
+
+// How many `from` orbs you must pay to acquire 1 `to` orb (0 if rate missing)
 function getCostRate(from: BaseCurrency, to: BaseCurrency, cross: CrossRates): number {
-  return 1 / Math.max(getConversionRate(from, to, cross), 0.000001);
+  const conv = getConversionRate(from, to, cross);
+  return conv > 0 ? 1 / conv : 0;
 }
 
 function toExalted(amount: number, currency: BaseCurrency, cross: CrossRates): number {
   if (currency === 'exalted') return amount;
   if (currency === 'chaos') return amount * cross.chaosInExalted.sell;
-  return amount * cross.vaalInExalted.sell;
+  if (currency === 'vaal') return amount * cross.vaalInExalted.sell;
+  return amount * cross.divineInExalted.sell;
+}
+
+function getEffectiveTargetPrice(
+  target: TargetCurrency,
+  base: BaseCurrency,
+  cross: CrossRates
+): BuySell {
+  if (target.id === 'divine') {
+    if (base === 'exalted') return cross.divineInExalted;
+    if (base === 'chaos') return cross.divineInChaos;
+    if (base === 'vaal') return cross.divineInVaal;
+    return { buy: 1, sell: 1 };
+  }
+  return target.prices[base];
+}
+
+// Smooth iPhone-friendly 2-decimal input
+function PriceInput({
+  value,
+  onChange,
+  placeholder,
+}: {
+  value: number;
+  onChange: (num: number) => void;
+  placeholder?: string;
+}) {
+  const [focused, setFocused] = useState(false);
+  const [draft, setDraft] = useState(value.toFixed(2));
+
+  useEffect(() => {
+    if (!focused) {
+      setDraft(value.toFixed(2));
+    }
+  }, [value, focused]);
+
+  return (
+    <input
+      type="text"
+      inputMode="decimal"
+      value={draft}
+      placeholder={placeholder || '0.00'}
+      onFocus={(e) => {
+        setFocused(true);
+        e.currentTarget.select();
+      }}
+      onChange={(e) => {
+        const cleaned = e.target.value.replace(',', '.');
+        if (!/^\d*\.?\d{0,2}$/.test(cleaned)) return;
+        setDraft(cleaned);
+        if (cleaned === '' || cleaned === '.') {
+          onChange(0);
+          return;
+        }
+        const parsed = parseFloat(cleaned);
+        if (!Number.isNaN(parsed)) {
+          onChange(round2(parsed));
+        }
+      }}
+      onBlur={() => {
+        setFocused(false);
+        const parsed = parseFloat(draft);
+        const finalVal = Number.isNaN(parsed) ? 0 : round2(parsed);
+        onChange(finalVal);
+        setDraft(finalVal.toFixed(2));
+      }}
+      className="w-full rounded-lg bg-slate-950 border border-slate-700 focus:border-amber-500 focus:outline-none px-2 py-1.5 text-right text-xs font-mono text-slate-100"
+    />
+  );
 }
 
 export default function App() {
@@ -95,35 +280,53 @@ export default function App() {
   const [authLoading, setAuthLoading] = useState<boolean>(false);
   const [authError, setAuthError] = useState<string | null>(null);
 
-  const [activeTab, setActiveTab] = useState<ActiveTab>('currency');
+  const [activeTab, setActiveTab] = useState<TabMode>('flips');
 
-  // Currency Flips state
+  // Load saved manual prices first so iPhone reloads never wipe user edits
+  const savedInitial = useMemo(() => {
+    try {
+      const raw = localStorage.getItem(PRICES_STORAGE_KEY);
+      if (!raw) return null;
+      return JSON.parse(raw) as { crossRates?: CrossRates; targets?: TargetCurrency[] };
+    } catch {
+      return null;
+    }
+  }, []);
+
   const [meta, setMeta] = useState<{ league?: string; source?: string; updatedAt?: string }>({});
-  const [targets, setTargets] = useState<TargetCurrency[]>([]);
-  const [crossRates, setCrossRates] = useState<CrossRates | null>(null);
+  const [crossRates, setCrossRates] = useState<CrossRates>(
+    savedInitial?.crossRates || DEFAULT_CROSS_RATES
+  );
+  const [targets, setTargets] = useState<TargetCurrency[]>(
+    savedInitial?.targets?.length ? savedInitial.targets : DEFAULT_TARGETS
+  );
   const [selectedId, setSelectedId] = useState<string>('annulment');
   const [quantity, setQuantity] = useState<number>(3);
   const [targetRoi, setTargetRoi] = useState<number>(5);
   const [goldPerOrbStep, setGoldPerOrbStep] = useState<number>(150);
   const [startFilter, setStartFilter] = useState<BaseCurrency | 'all'>('all');
-  const [showEditor, setShowEditor] = useState<boolean>(false);
   const [expandedRouteId, setExpandedRouteId] = useState<string | null>(null);
   const [loading, setLoading] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
 
-  // White Bases module state
+  // White Bases tab state
+  const [minWhiteEx, setMinWhiteEx] = useState<number>(3);
   const [whiteCategories, setWhiteCategories] = useState<WhiteBaseCategory[]>([]);
-  const [whiteMeta, setWhiteMeta] = useState<{ league?: string; updatedAt?: string }>({});
-  const [minExalted, setMinExalted] = useState<number>(3);
   const [whiteLoading, setWhiteLoading] = useState<boolean>(false);
   const [whiteError, setWhiteError] = useState<string | null>(null);
+
+  // Persist manual prices whenever edited
+  useEffect(() => {
+    try {
+      localStorage.setItem(PRICES_STORAGE_KEY, JSON.stringify({ crossRates, targets }));
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [crossRates, targets]);
 
   const handleLogout = (reason?: string) => {
     localStorage.removeItem(TOKEN_KEY);
     setToken(null);
-    setTargets([]);
-    setCrossRates(null);
-    setWhiteCategories([]);
     if (reason) setAuthError(reason);
   };
 
@@ -152,7 +355,7 @@ export default function App() {
     }
   };
 
-  const fetchRates = async (force = false, activeToken = token) => {
+  const syncRatesFromApi = async (force = false, activeToken = token) => {
     if (!activeToken) return;
     setLoading(true);
     setError(null);
@@ -167,29 +370,114 @@ export default function App() {
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data = await res.json();
       setMeta({ league: data.league, source: data.source, updatedAt: data.updatedAt });
-      setCrossRates(data.crossRates);
-      setTargets(data.targets || []);
-      if (data.targets?.length && !data.targets.some((t: TargetCurrency) => t.id === selectedId)) {
-        setSelectedId(data.targets[0].id);
+
+      const apiTargets = (data.targets || []).filter((t: any) => t.id !== 'mirror');
+      const divFromApi = apiTargets.find((t: any) => t.id === 'divine');
+
+      const nextCross: CrossRates = {
+        divineInExalted: {
+          buy: round2(
+            data.crossRates?.divineInExalted?.buy ??
+              divFromApi?.prices?.exalted?.buy ??
+              DEFAULT_CROSS_RATES.divineInExalted.buy
+          ),
+          sell: round2(
+            data.crossRates?.divineInExalted?.sell ??
+              divFromApi?.prices?.exalted?.sell ??
+              DEFAULT_CROSS_RATES.divineInExalted.sell
+          ),
+        },
+        divineInChaos: {
+          buy: round2(
+            data.crossRates?.divineInChaos?.buy ??
+              divFromApi?.prices?.chaos?.buy ??
+              DEFAULT_CROSS_RATES.divineInChaos.buy
+          ),
+          sell: round2(
+            data.crossRates?.divineInChaos?.sell ??
+              divFromApi?.prices?.chaos?.sell ??
+              DEFAULT_CROSS_RATES.divineInChaos.sell
+          ),
+        },
+        divineInVaal: {
+          buy: round2(
+            data.crossRates?.divineInVaal?.buy ??
+              divFromApi?.prices?.vaal?.buy ??
+              DEFAULT_CROSS_RATES.divineInVaal.buy
+          ),
+          sell: round2(
+            data.crossRates?.divineInVaal?.sell ??
+              divFromApi?.prices?.vaal?.sell ??
+              DEFAULT_CROSS_RATES.divineInVaal.sell
+          ),
+        },
+        chaosInExalted: {
+          buy: round2(data.crossRates?.chaosInExalted?.buy ?? DEFAULT_CROSS_RATES.chaosInExalted.buy),
+          sell: round2(data.crossRates?.chaosInExalted?.sell ?? DEFAULT_CROSS_RATES.chaosInExalted.sell),
+        },
+        chaosInVaal: {
+          buy: round2(data.crossRates?.chaosInVaal?.buy ?? DEFAULT_CROSS_RATES.chaosInVaal.buy),
+          sell: round2(data.crossRates?.chaosInVaal?.sell ?? DEFAULT_CROSS_RATES.chaosInVaal.sell),
+        },
+        vaalInExalted: {
+          buy: round2(data.crossRates?.vaalInExalted?.buy ?? DEFAULT_CROSS_RATES.vaalInExalted.buy),
+          sell: round2(data.crossRates?.vaalInExalted?.sell ?? DEFAULT_CROSS_RATES.vaalInExalted.sell),
+        },
+      };
+
+      const divExBuy = nextCross.divineInExalted.buy;
+      const divExSell = nextCross.divineInExalted.sell;
+
+      const normalizedTargets: TargetCurrency[] = apiTargets.map((t: any) => {
+        const exBuy = round2(t.prices?.exalted?.buy ?? 0);
+        const exSell = round2(t.prices?.exalted?.sell ?? 0);
+        const derivedDivBuy =
+          t.id === 'divine' ? 1 : divExBuy > 0 ? round2(exBuy / divExBuy) : 0;
+        const derivedDivSell =
+          t.id === 'divine' ? 1 : divExSell > 0 ? round2(exSell / divExSell) : 0;
+
+        return {
+          id: t.id,
+          name: t.name,
+          defaultGoldPerStep: t.defaultGoldPerStep ?? 100,
+          prices: {
+            exalted: { buy: exBuy, sell: exSell },
+            chaos: {
+              buy: round2(t.prices?.chaos?.buy ?? 0),
+              sell: round2(t.prices?.chaos?.sell ?? 0),
+            },
+            vaal: {
+              buy: round2(t.prices?.vaal?.buy ?? 0),
+              sell: round2(t.prices?.vaal?.sell ?? 0),
+            },
+            divine: {
+              buy: round2(t.prices?.divine?.buy ?? derivedDivBuy),
+              sell: round2(t.prices?.divine?.sell ?? derivedDivSell),
+            },
+          },
+        };
+      });
+
+      setCrossRates(nextCross);
+      if (normalizedTargets.length) {
+        setTargets(normalizedTargets);
+        if (!normalizedTargets.some((t) => t.id === selectedId)) {
+          setSelectedId(normalizedTargets[0].id);
+        }
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to fetch rates');
+      setError(err instanceof Error ? err.message : 'Failed to fetch baseline rates');
     } finally {
       setLoading(false);
     }
   };
 
-  const fetchWhiteItems = async (force = false, minEx = minExalted, activeToken = token) => {
+  const fetchWhiteItems = async (minEx = minWhiteEx, activeToken = token) => {
     if (!activeToken) return;
     setWhiteLoading(true);
     setWhiteError(null);
     try {
-      const params = new URLSearchParams({
-        min_exalted: String(minEx),
-        limit_per_category: '2',
-      });
-      if (force) params.set('force', 'true');
-      const res = await fetch(`${API_URL}/api/white-items?${params.toString()}`, {
+      const res = await fetch(`${API_URL}/api/white-items?min_ex=${minEx}`, {
         headers: { Authorization: `Bearer ${activeToken}` },
       });
       if (res.status === 401) {
@@ -198,26 +486,32 @@ export default function App() {
       }
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data = await res.json();
-      setWhiteMeta({ league: data.league, updatedAt: data.updatedAt });
-      setWhiteCategories(data.categories || []);
+      if (Array.isArray(data.categories)) {
+        setWhiteCategories(data.categories);
+      } else if (Array.isArray(data.items)) {
+        setWhiteCategories([{ category: 'Belts', items: data.items }]);
+      } else {
+        setWhiteCategories([]);
+      }
     } catch (err) {
-      setWhiteError(err instanceof Error ? err.message : 'Failed to fetch white items');
+      setWhiteError(err instanceof Error ? err.message : 'Failed to load white bases');
     } finally {
       setWhiteLoading(false);
     }
   };
 
+  // Only auto-sync API rates if the user has no saved manual prices yet
   useEffect(() => {
-    if (token) {
-      fetchRates(false, token);
+    if (token && !savedInitial) {
+      syncRatesFromApi(false, token);
     }
   }, [token]);
 
   useEffect(() => {
-    if (token && activeTab === 'white' && whiteCategories.length === 0 && !whiteLoading) {
-      fetchWhiteItems(false, minExalted, token);
+    if (token && activeTab === 'whites' && whiteCategories.length === 0) {
+      fetchWhiteItems(minWhiteEx, token);
     }
-  }, [activeTab, token]);
+  }, [token, activeTab]);
 
   const activeTarget = targets.find((t) => t.id === selectedId) || targets[0];
 
@@ -227,33 +521,40 @@ export default function App() {
     }
   }, [activeTarget?.id]);
 
-  const updateTargetPrice = (base: BaseCurrency, side: 'buy' | 'sell', value: string) => {
-    const num = parseFloat(value);
-    if (Number.isNaN(num)) return;
+  const updateTargetPrice = (base: BaseCurrency, side: 'buy' | 'sell', value: number) => {
     setTargets((prev) =>
       prev.map((t) =>
         t.id === activeTarget?.id
-          ? { ...t, prices: { ...t.prices, [base]: { ...t.prices[base], [side]: num } } }
+          ? { ...t, prices: { ...t.prices, [base]: { ...t.prices[base], [side]: value } } }
           : t
       )
     );
   };
 
-  const updateCrossRate = (pair: keyof CrossRates, side: 'buy' | 'sell', value: string) => {
-    const num = parseFloat(value);
-    if (Number.isNaN(num) || !crossRates) return;
-    setCrossRates({ ...crossRates, [pair]: { ...crossRates[pair], [side]: num } });
+  const updateCrossRate = (pair: keyof CrossRates, side: 'buy' | 'sell', value: number) => {
+    setCrossRates((prev) => ({
+      ...prev,
+      [pair]: { ...prev[pair], [side]: value },
+    }));
   };
 
+  // Compute all valid 2-step & 3-step routes with strict whole-orb rounding at every step
   const routes = useMemo<RouteResult[]>(() => {
-    if (!activeTarget || !crossRates) return [];
+    if (!activeTarget) return [];
     const results: RouteResult[] = [];
-    const qty = Math.max(1, quantity);
+    const qty = Math.max(1, Math.floor(quantity || 1));
 
-    for (const start of BASE_CURRENCIES) {
-      {
-        const cost = qty * activeTarget.prices[start].buy;
-        const revenue = qty * activeTarget.prices[start].sell;
+    const validBases = BASE_CURRENCIES.filter((b) => b !== activeTarget.id);
+
+    for (const start of validBases) {
+      const startPrice = getEffectiveTargetPrice(activeTarget, start, crossRates);
+
+      // 1) Direct Flip: Start -> Target -> Start (2 steps)
+      if (startPrice.buy > 0 && startPrice.sell > 0) {
+        const exactCost = qty * startPrice.buy;
+        const cost = payWholeOrbs(exactCost);
+        const exactRevenue = qty * startPrice.sell;
+        const revenue = receiveWholeOrbs(exactRevenue);
         const netProfit = revenue - cost;
         const roiPercent = cost > 0 ? (netProfit / cost) * 100 : 0;
         const profitInExalted = toExalted(netProfit, start, crossRates);
@@ -277,25 +578,33 @@ export default function App() {
           targetSellPrice: breakEven * (1 + targetRoi / 100),
           sellPriceUnit: start,
           stepsDetail: [
-            `1. Buy ${qty}× ${activeTarget.name} for ${cost.toFixed(2)} ${LABELS[start]} (${activeTarget.prices[start].buy}/ea)`,
-            `2. Sell ${qty}× ${activeTarget.name} for ${revenue.toFixed(2)} ${LABELS[start]} (${activeTarget.prices[start].sell}/ea)`,
+            `1. Buy ${qty}× ${activeTarget.name} → Pay ${formatStepAmount(cost, exactCost, 'up')} ${LABELS[start]} (${startPrice.buy.toFixed(2)}/ea)`,
+            `2. Sell ${qty}× ${activeTarget.name} → Receive ${formatStepAmount(revenue, exactRevenue, 'down')} ${LABELS[start]} (${startPrice.sell.toFixed(2)}/ea)`,
           ],
         });
       }
 
-      for (const mid of BASE_CURRENCIES) {
+      for (const mid of validBases) {
         if (mid === start) continue;
+        const midPrice = getEffectiveTargetPrice(activeTarget, mid, crossRates);
 
-        {
-          const cost = qty * activeTarget.prices[start].buy;
-          const midReceived = qty * activeTarget.prices[mid].sell;
-          const midToStartRate = getConversionRate(mid, start, crossRates);
-          const revenue = midReceived * midToStartRate;
+        // 2) Sell Bridge: Start -> Target -> Mid -> Start (3 steps)
+        const midToStartRate = getConversionRate(mid, start, crossRates);
+        if (startPrice.buy > 0 && midPrice.sell > 0 && midToStartRate > 0) {
+          const exactCost = qty * startPrice.buy;
+          const cost = payWholeOrbs(exactCost);
+
+          const exactMidReceived = qty * midPrice.sell;
+          const midReceived = receiveWholeOrbs(exactMidReceived);
+
+          const exactRevenue = midReceived * midToStartRate;
+          const revenue = receiveWholeOrbs(exactRevenue);
+
           const netProfit = revenue - cost;
           const roiPercent = cost > 0 ? (netProfit / cost) * 100 : 0;
           const profitInExalted = toExalted(netProfit, start, crossRates);
           const totalGold = goldPerOrbStep * qty * 3;
-          const breakEven = cost / Math.max(qty * midToStartRate, 0.000001);
+          const breakEven = cost / (qty * midToStartRate);
 
           results.push({
             id: `${start}-sell-${mid}`,
@@ -314,18 +623,25 @@ export default function App() {
             targetSellPrice: breakEven * (1 + targetRoi / 100),
             sellPriceUnit: mid,
             stepsDetail: [
-              `1. Buy ${qty}× ${activeTarget.name} for ${cost.toFixed(2)} ${LABELS[start]} (${activeTarget.prices[start].buy}/ea)`,
-              `2. Sell ${qty}× ${activeTarget.name} for ${midReceived.toFixed(2)} ${LABELS[mid]} (${activeTarget.prices[mid].sell}/ea)`,
-              `3. Convert ${midReceived.toFixed(2)} ${LABELS[mid]} → ${revenue.toFixed(2)} ${LABELS[start]}`,
+              `1. Buy ${qty}× ${activeTarget.name} → Pay ${formatStepAmount(cost, exactCost, 'up')} ${LABELS[start]} (${startPrice.buy.toFixed(2)}/ea)`,
+              `2. Sell ${qty}× ${activeTarget.name} → Receive ${formatStepAmount(midReceived, exactMidReceived, 'down')} ${LABELS[mid]} (${midPrice.sell.toFixed(2)}/ea)`,
+              `3. Convert ${midReceived} ${LABELS[mid]} → Receive ${formatStepAmount(revenue, exactRevenue, 'down')} ${LABELS[start]}`,
             ],
           });
         }
 
-        {
-          const midNeeded = qty * activeTarget.prices[mid].buy;
-          const startToMidCost = getCostRate(start, mid, crossRates);
-          const cost = midNeeded * startToMidCost;
-          const revenue = qty * activeTarget.prices[start].sell;
+        // 3) Buy Bridge: Start -> Mid -> Target -> Start (3 steps)
+        const startToMidCost = getCostRate(start, mid, crossRates);
+        if (midPrice.buy > 0 && startPrice.sell > 0 && startToMidCost > 0) {
+          const exactMidNeeded = qty * midPrice.buy;
+          const midNeeded = payWholeOrbs(exactMidNeeded);
+
+          const exactCost = midNeeded * startToMidCost;
+          const cost = payWholeOrbs(exactCost);
+
+          const exactRevenue = qty * startPrice.sell;
+          const revenue = receiveWholeOrbs(exactRevenue);
+
           const netProfit = revenue - cost;
           const roiPercent = cost > 0 ? (netProfit / cost) * 100 : 0;
           const profitInExalted = toExalted(netProfit, start, crossRates);
@@ -349,9 +665,9 @@ export default function App() {
             targetSellPrice: breakEven * (1 + targetRoi / 100),
             sellPriceUnit: start,
             stepsDetail: [
-              `1. Convert ${cost.toFixed(2)} ${LABELS[start]} → ${midNeeded.toFixed(2)} ${LABELS[mid]}`,
-              `2. Buy ${qty}× ${activeTarget.name} for ${midNeeded.toFixed(2)} ${LABELS[mid]} (${activeTarget.prices[mid].buy}/ea)`,
-              `3. Sell ${qty}× ${activeTarget.name} for ${revenue.toFixed(2)} ${LABELS[start]} (${activeTarget.prices[start].sell}/ea)`,
+              `1. Buy ${midNeeded} ${LABELS[mid]} → Pay ${formatStepAmount(cost, exactCost, 'up')} ${LABELS[start]}`,
+              `2. Buy ${qty}× ${activeTarget.name} → Pay ${formatStepAmount(midNeeded, exactMidNeeded, 'up')} ${LABELS[mid]} (${midPrice.buy.toFixed(2)}/ea)`,
+              `3. Sell ${qty}× ${activeTarget.name} → Receive ${formatStepAmount(revenue, exactRevenue, 'down')} ${LABELS[start]} (${startPrice.sell.toFixed(2)}/ea)`,
             ],
           });
         }
@@ -361,6 +677,7 @@ export default function App() {
     return results.sort((a, b) => b.profitInExalted - a.profitInExalted);
   }, [activeTarget, crossRates, quantity, targetRoi, goldPerOrbStep]);
 
+  // PIN Lock Screen
   if (!token) {
     return (
       <div className="min-h-screen max-w-md mx-auto p-6 flex flex-col justify-center">
@@ -406,25 +723,32 @@ export default function App() {
 
   return (
     <div className="min-h-screen max-w-md mx-auto p-4 pb-12 space-y-4">
+      {/* Header */}
       <header className="flex items-center justify-between pt-1 gap-2">
         <div>
-          <h1 className="text-xl font-bold text-amber-400">PoE 2 Tracker</h1>
-          <p className="text-xs text-slate-400">
-            {(activeTab === 'currency' ? meta.league : whiteMeta.league) || 'Loading...'}
-            {activeTab === 'currency' && meta.source ? ` • ${meta.source}` : ''}
-            {activeTab === 'currency' && meta.updatedAt ? ` • ${meta.updatedAt}` : ''}
-            {activeTab === 'white' && whiteMeta.updatedAt ? ` • ${whiteMeta.updatedAt}` : ''}
+          <h1 className="text-xl font-bold text-amber-400">PoE 2 Flip Finder</h1>
+          <p className="text-[11px] text-slate-400">
+            {meta.league || 'Manual Prices'} {meta.updatedAt ? `• Synced ${meta.updatedAt}` : '• Whole-Orb Rounding'}
           </p>
         </div>
         <div className="flex items-center gap-1.5">
-          <button
-            onClick={() =>
-              activeTab === 'currency' ? fetchRates(true) : fetchWhiteItems(true, minExalted)
-            }
-            className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs font-medium active:scale-95 transition"
-          >
-            Refresh
-          </button>
+          {activeTab === 'flips' ? (
+            <button
+              onClick={() => syncRatesFromApi(true)}
+              disabled={loading}
+              className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-50 text-xs font-medium active:scale-95 transition"
+            >
+              {loading ? 'Syncing...' : 'Sync API'}
+            </button>
+          ) : (
+            <button
+              onClick={() => fetchWhiteItems(minWhiteEx)}
+              disabled={whiteLoading}
+              className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-50 text-xs font-medium active:scale-95 transition"
+            >
+              {whiteLoading ? 'Loading...' : 'Refresh'}
+            </button>
+          )}
           <button
             onClick={() => handleLogout()}
             className="px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-slate-300 hover:text-white text-xs font-medium active:scale-95 transition"
@@ -438,417 +762,385 @@ export default function App() {
       {/* Main Module Tabs */}
       <div className="grid grid-cols-2 gap-1.5 bg-slate-900 p-1 rounded-xl border border-slate-800">
         <button
-          onClick={() => setActiveTab('currency')}
+          onClick={() => setActiveTab('flips')}
           className={`py-2 rounded-lg text-xs font-bold transition ${
-            activeTab === 'currency'
-              ? 'bg-amber-500 text-slate-950'
-              : 'text-slate-400 hover:text-slate-200'
+            activeTab === 'flips' ? 'bg-amber-500 text-slate-950' : 'text-slate-400'
           }`}
         >
           Currency Flips
         </button>
         <button
-          onClick={() => setActiveTab('white')}
+          onClick={() => setActiveTab('whites')}
           className={`py-2 rounded-lg text-xs font-bold transition ${
-            activeTab === 'white'
-              ? 'bg-amber-500 text-slate-950'
-              : 'text-slate-400 hover:text-slate-200'
+            activeTab === 'whites' ? 'bg-amber-500 text-slate-950' : 'text-slate-400'
           }`}
         >
-          White Bases (&gt;{minExalted} Ex)
+          White Bases (&gt;{minWhiteEx} Ex)
         </button>
       </div>
 
-      {/* ================= MODULE 1: CURRENCY FLIPS ================= */}
-      {activeTab === 'currency' && (
+      {/* ==================== TAB 1: CURRENCY FLIPS ==================== */}
+      {activeTab === 'flips' && activeTarget && (
         <>
-          {loading && (
-            <div className="p-6 text-center rounded-xl bg-slate-900 text-sm text-slate-300">
-              Waking up server & fetching live rates...
-            </div>
-          )}
-
           {error && (
-            <div className="p-4 rounded-xl bg-red-950/60 border border-red-800 text-sm text-red-200">
-              Error loading rates: {error}
+            <div className="p-3 rounded-xl bg-red-950/60 border border-red-800 text-xs text-red-200">
+              API sync note: {error} (You can still enter prices manually below.)
             </div>
           )}
 
-          {!loading && !error && activeTarget && crossRates && (
-            <>
-              <div className="flex gap-2 overflow-x-auto pb-1">
-                {targets.map((t) => (
-                  <button
-                    key={t.id}
-                    onClick={() => setSelectedId(t.id)}
-                    className={`px-3.5 py-2 rounded-xl text-xs font-semibold whitespace-nowrap border transition ${
-                      activeTarget.id === t.id
-                        ? 'bg-amber-500 text-slate-950 border-amber-400'
-                        : 'bg-slate-900 text-slate-300 border-slate-800'
-                    }`}
-                  >
-                    {t.name}
-                  </button>
-                ))}
-              </div>
-
-              <div className="grid grid-cols-3 gap-2 bg-slate-900 p-3 rounded-2xl border border-slate-800">
-                <div>
-                  <label className="block text-[11px] text-slate-400 mb-1">Qty Orbs</label>
-                  <input
-                    type="number"
-                    min={1}
-                    value={quantity}
-                    onChange={(e) => setQuantity(Math.max(1, Number(e.target.value)))}
-                    className="w-full rounded-lg bg-slate-950 border border-slate-700 px-2.5 py-1.5 text-sm"
-                  />
-                </div>
-                <div>
-                  <label className="block text-[11px] text-slate-400 mb-1">Target ROI %</label>
-                  <input
-                    type="number"
-                    step="any"
-                    value={targetRoi}
-                    onChange={(e) => setTargetRoi(Number(e.target.value))}
-                    className="w-full rounded-lg bg-slate-950 border border-slate-700 px-2.5 py-1.5 text-sm"
-                  />
-                </div>
-                <div>
-                  <label className="block text-[11px] text-slate-400 mb-1">Gold / Orb / Step</label>
-                  <input
-                    type="number"
-                    min={0}
-                    value={goldPerOrbStep}
-                    onChange={(e) => setGoldPerOrbStep(Math.max(0, Number(e.target.value)))}
-                    className="w-full rounded-lg bg-slate-950 border border-slate-700 px-2.5 py-1.5 text-sm"
-                  />
-                </div>
-              </div>
-
+          {/* Target Currency Selector */}
+          <div className="flex gap-2 overflow-x-auto pb-1">
+            {targets.map((t) => (
               <button
-                onClick={() => setShowEditor(!showEditor)}
-                className="w-full py-2 px-3 rounded-xl bg-slate-900 border border-slate-800 text-xs font-medium text-amber-300 flex justify-between items-center"
+                key={t.id}
+                onClick={() => setSelectedId(t.id)}
+                className={`px-3.5 py-2 rounded-xl text-xs font-semibold whitespace-nowrap border transition ${
+                  activeTarget.id === t.id
+                    ? 'bg-amber-500 text-slate-950 border-amber-400'
+                    : 'bg-slate-900 text-slate-300 border-slate-800'
+                }`}
               >
-                <span>Override Live Prices (Optional)</span>
-                <span>{showEditor ? '▲ Hide' : '▼ Edit'}</span>
+                {t.name}
               </button>
+            ))}
+          </div>
 
-              {showEditor && (
-                <div className="p-3.5 rounded-2xl bg-slate-900 border border-slate-700 space-y-4 text-xs">
-                  <div className="space-y-2">
-                    <p className="font-semibold text-amber-400">
-                      {activeTarget.name} Prices (per 1 orb)
-                    </p>
-                    {BASE_CURRENCIES.map((base) => (
-                      <div key={base} className="grid grid-cols-3 gap-2 items-center">
-                        <span className="text-slate-300 font-medium">In {LABELS[base]}</span>
-                        <input
-                          type="number"
-                          step="any"
-                          value={activeTarget.prices[base].buy}
-                          onChange={(e) => updateTargetPrice(base, 'buy', e.target.value)}
-                          placeholder="Buy"
-                          className="rounded-lg bg-slate-950 border border-slate-700 px-2 py-1.5"
-                        />
-                        <input
-                          type="number"
-                          step="any"
-                          value={activeTarget.prices[base].sell}
-                          onChange={(e) => updateTargetPrice(base, 'sell', e.target.value)}
-                          placeholder="Sell"
-                          className="rounded-lg bg-slate-950 border border-slate-700 px-2 py-1.5"
-                        />
-                      </div>
-                    ))}
-                    <div className="grid grid-cols-3 gap-2 text-[10px] text-slate-500">
-                      <span />
-                      <span>Buy Cost</span>
-                      <span>Sell Return</span>
-                    </div>
-                  </div>
+          {/* Quantity, Target ROI, Gold Fee */}
+          <div className="grid grid-cols-3 gap-2 bg-slate-900 p-3 rounded-2xl border border-slate-800">
+            <div>
+              <label className="block text-[11px] text-slate-400 mb-1">Qty Orbs</label>
+              <input
+                type="number"
+                inputMode="numeric"
+                min={1}
+                value={quantity}
+                onChange={(e) => setQuantity(Math.max(1, Math.floor(Number(e.target.value) || 1)))}
+                className="w-full rounded-lg bg-slate-950 border border-slate-700 px-2.5 py-1.5 text-sm font-mono"
+              />
+            </div>
+            <div>
+              <label className="block text-[11px] text-slate-400 mb-1">Target ROI %</label>
+              <input
+                type="number"
+                inputMode="decimal"
+                step="any"
+                value={targetRoi}
+                onChange={(e) => setTargetRoi(Number(e.target.value) || 0)}
+                className="w-full rounded-lg bg-slate-950 border border-slate-700 px-2.5 py-1.5 text-sm font-mono"
+              />
+            </div>
+            <div>
+              <label className="block text-[11px] text-slate-400 mb-1">Gold / Orb / Step</label>
+              <input
+                type="number"
+                inputMode="numeric"
+                min={0}
+                value={goldPerOrbStep}
+                onChange={(e) => setGoldPerOrbStep(Math.max(0, Number(e.target.value) || 0))}
+                className="w-full rounded-lg bg-slate-950 border border-slate-700 px-2.5 py-1.5 text-sm font-mono"
+              />
+            </div>
+          </div>
 
-                  <div className="pt-3 border-t border-slate-800 space-y-2">
-                    <p className="font-semibold text-slate-300">Base Cross-Rates (Buy / Sell)</p>
-                    {(
-                      [
-                        ['chaosInExalted', '1 Chaos → Ex'],
-                        ['vaalInExalted', '1 Vaal → Ex'],
-                        ['chaosInVaal', '1 Chaos → Vaal'],
-                      ] as const
-                    ).map(([key, label]) => (
-                      <div key={key} className="grid grid-cols-3 gap-2 items-center">
-                        <span className="text-slate-400">{label}</span>
-                        <input
-                          type="number"
-                          step="any"
-                          value={crossRates[key].buy}
-                          onChange={(e) => updateCrossRate(key, 'buy', e.target.value)}
-                          className="rounded-lg bg-slate-950 border border-slate-700 px-2 py-1.5"
-                        />
-                        <input
-                          type="number"
-                          step="any"
-                          value={crossRates[key].sell}
-                          onChange={(e) => updateCrossRate(key, 'sell', e.target.value)}
-                          className="rounded-lg bg-slate-950 border border-slate-700 px-2 py-1.5"
-                        />
-                      </div>
-                    ))}
-                  </div>
+          {/* ALWAYS-VISIBLE MANUAL PRICE ENTRY */}
+          <div className="p-3.5 rounded-2xl bg-slate-900 border border-slate-700 space-y-4">
+            {/* Target Prices (if target is not Divine, which is already in Core Rates below) */}
+            {activeTarget.id !== 'divine' && (
+              <div className="space-y-2">
+                <div className="grid grid-cols-[1fr_88px_88px] gap-2 items-center">
+                  <span className="text-xs font-bold text-amber-400">
+                    {activeTarget.name} (1 orb)
+                  </span>
+                  <span className="text-[10px] uppercase tracking-wider text-slate-400 text-right pr-1">
+                    Buy (Pay)
+                  </span>
+                  <span className="text-[10px] uppercase tracking-wider text-slate-400 text-right pr-1">
+                    Sell (Get)
+                  </span>
                 </div>
-              )}
 
-              <div className="grid grid-cols-4 gap-1.5 bg-slate-900 p-1 rounded-xl">
-                {(['all', 'exalted', 'chaos', 'vaal'] as const).map((f) => (
-                  <button
-                    key={f}
-                    onClick={() => setStartFilter(f)}
-                    className={`py-1.5 rounded-lg text-xs font-semibold transition ${
-                      startFilter === f ? 'bg-amber-500 text-slate-950' : 'text-slate-400'
-                    }`}
-                  >
-                    {f === 'all' ? 'All' : LABELS[f]}
-                  </button>
+                {BASE_CURRENCIES.map((base) => (
+                  <div key={base} className="grid grid-cols-[1fr_88px_88px] gap-2 items-center">
+                    <span className="text-xs font-medium text-slate-200">In {LABELS[base]}</span>
+                    <PriceInput
+                      value={activeTarget.prices[base].buy}
+                      onChange={(val) => updateTargetPrice(base, 'buy', val)}
+                    />
+                    <PriceInput
+                      value={activeTarget.prices[base].sell}
+                      onChange={(val) => updateTargetPrice(base, 'sell', val)}
+                    />
+                  </div>
+                ))}
+              </div>
+            )}
+
+            {/* Core Currency Rates: Divine, Chaos, Vaal, Exalted */}
+            <div
+              className={`space-y-2 ${
+                activeTarget.id !== 'divine' ? 'pt-3 border-t border-slate-800' : ''
+              }`}
+            >
+              <div className="grid grid-cols-[1fr_88px_88px] gap-2 items-center">
+                <span className="text-xs font-bold text-sky-300">
+                  Divine / Chaos / Vaal / Exalted
+                </span>
+                <span className="text-[10px] uppercase tracking-wider text-slate-400 text-right pr-1">
+                  Buy (Pay)
+                </span>
+                <span className="text-[10px] uppercase tracking-wider text-slate-400 text-right pr-1">
+                  Sell (Get)
+                </span>
+              </div>
+
+              {(
+                [
+                  ['divineInExalted', '1 Divine → Exalted'],
+                  ['divineInChaos', '1 Divine → Chaos'],
+                  ['divineInVaal', '1 Divine → Vaal'],
+                  ['chaosInExalted', '1 Chaos → Exalted'],
+                  ['chaosInVaal', '1 Chaos → Vaal'],
+                  ['vaalInExalted', '1 Vaal → Exalted'],
+                ] as const
+              ).map(([key, label]) => (
+                <div key={key} className="grid grid-cols-[1fr_88px_88px] gap-2 items-center">
+                  <span className="text-xs text-slate-300">{label}</span>
+                  <PriceInput
+                    value={crossRates[key].buy}
+                    onChange={(val) => updateCrossRate(key, 'buy', val)}
+                  />
+                  <PriceInput
+                    value={crossRates[key].sell}
+                    onChange={(val) => updateCrossRate(key, 'sell', val)}
+                  />
+                </div>
+              ))}
+            </div>
+          </div>
+
+          {/* Start Currency Filter */}
+          <div className="grid grid-cols-5 gap-1 bg-slate-900 p-1 rounded-xl border border-slate-800">
+            {(['all', 'exalted', 'chaos', 'vaal', 'divine'] as const).map((f) => (
+              <button
+                key={f}
+                onClick={() => setStartFilter(f)}
+                className={`py-1.5 rounded-lg text-[11px] font-semibold transition ${
+                  startFilter === f ? 'bg-amber-500 text-slate-950' : 'text-slate-400'
+                }`}
+              >
+                {f === 'all' ? 'All' : LABELS[f]}
+              </button>
+            ))}
+          </div>
+
+          {/* Best Route Spotlight */}
+          {bestRoute ? (
+            <div className="p-4 rounded-2xl bg-emerald-950/40 border border-emerald-500/60 space-y-2.5">
+              <div className="flex items-center justify-between">
+                <span className="text-[11px] font-bold uppercase tracking-wider text-emerald-400">
+                  ★ Best Profit Route (Whole Orbs)
+                </span>
+                <span className="text-xs px-2 py-0.5 rounded-full bg-emerald-900/80 text-emerald-200">
+                  {bestRoute.stepsCount} steps • {bestRoute.totalGold.toLocaleString()}g
+                </span>
+              </div>
+
+              <div className="text-sm font-bold text-white">{bestRoute.label}</div>
+
+              <div className="flex items-baseline justify-between">
+                <span
+                  className={`text-lg font-extrabold ${
+                    bestRoute.netProfit > 0
+                      ? 'text-emerald-400'
+                      : bestRoute.netProfit === 0
+                      ? 'text-slate-300'
+                      : 'text-red-400'
+                  }`}
+                >
+                  {bestRoute.netProfit > 0 ? '+' : ''}
+                  {bestRoute.netProfit} {LABELS[bestRoute.startCurrency]}
+                </span>
+                <span className="text-xs font-semibold text-emerald-300">
+                  ROI {bestRoute.roiPercent.toFixed(1)}% ({bestRoute.profitPer1kGoldEx.toFixed(1)} Ex / 1k g)
+                </span>
+              </div>
+
+              <div className="text-xs text-slate-300 space-y-1 pt-2 border-t border-emerald-900/60">
+                {bestRoute.stepsDetail.map((s, idx) => (
+                  <div key={idx}>{s}</div>
                 ))}
               </div>
 
-              {bestRoute && (
-                <div className="p-4 rounded-2xl bg-emerald-950/40 border border-emerald-500/60 space-y-2.5">
-                  <div className="flex items-center justify-between">
-                    <span className="text-[11px] font-bold uppercase tracking-wider text-emerald-400">
-                      ★ Best Profit Route
-                    </span>
-                    <span className="text-xs px-2 py-0.5 rounded-full bg-emerald-900/80 text-emerald-200">
-                      {bestRoute.stepsCount} steps • {bestRoute.totalGold.toLocaleString()} Gold
-                    </span>
-                  </div>
-
-                  <div className="text-sm font-bold text-white">{bestRoute.label}</div>
-
-                  <div className="flex items-baseline justify-between">
-                    <span
-                      className={`text-lg font-extrabold ${
-                        bestRoute.netProfit >= 0 ? 'text-emerald-400' : 'text-red-400'
-                      }`}
-                    >
-                      {bestRoute.netProfit >= 0 ? '+' : ''}
-                      {bestRoute.netProfit.toFixed(2)} {LABELS[bestRoute.startCurrency]}
-                    </span>
-                    <span className="text-xs font-semibold text-emerald-300">
-                      ROI {bestRoute.roiPercent.toFixed(1)}% ({bestRoute.profitPer1kGoldEx.toFixed(1)} Ex / 1k Gold)
-                    </span>
-                  </div>
-
-                  <div className="text-xs text-slate-300 space-y-1 pt-2 border-t border-emerald-900/60">
-                    {bestRoute.stepsDetail.map((s, idx) => (
-                      <div key={idx}>{s}</div>
-                    ))}
-                  </div>
-
-                  <div className="grid grid-cols-2 gap-2 pt-2 border-t border-emerald-900/60 text-[11px]">
-                    <div className="bg-slate-950/60 p-2 rounded-lg">
-                      <span className="text-slate-400 block">Break-Even Sell</span>
-                      <span className="font-semibold text-slate-100">
-                        {bestRoute.breakEvenSellPrice.toFixed(2)} {LABELS[bestRoute.sellPriceUnit]}/orb
-                      </span>
-                    </div>
-                    <div className="bg-slate-950/60 p-2 rounded-lg">
-                      <span className="text-slate-400 block">Target (+{targetRoi}%) Sell</span>
-                      <span className="font-semibold text-amber-300">
-                        {bestRoute.targetSellPrice.toFixed(2)} {LABELS[bestRoute.sellPriceUnit]}/orb
-                      </span>
-                    </div>
-                  </div>
+              <div className="grid grid-cols-2 gap-2 pt-2 border-t border-emerald-900/60 text-[11px]">
+                <div className="bg-slate-950/60 p-2 rounded-lg">
+                  <span className="text-slate-400 block">Break-Even Sell</span>
+                  <span className="font-semibold text-slate-100">
+                    {bestRoute.breakEvenSellPrice.toFixed(2)} {LABELS[bestRoute.sellPriceUnit]}/orb
+                  </span>
                 </div>
-              )}
-
-              <div className="space-y-2">
-                <h2 className="text-xs font-semibold text-slate-400 uppercase tracking-wider">
-                  All Combinations ({filteredRoutes.length})
-                </h2>
-                {filteredRoutes.map((route, idx) => {
-                  const isOpen = expandedRouteId === route.id;
-                  return (
-                    <div
-                      key={route.id}
-                      onClick={() => setExpandedRouteId(isOpen ? null : route.id)}
-                      className={`p-3 rounded-xl border cursor-pointer transition ${
-                        idx === 0
-                          ? 'bg-slate-900 border-emerald-600/60'
-                          : 'bg-slate-900/70 border-slate-800'
-                      }`}
-                    >
-                      <div className="flex items-center justify-between gap-2">
-                        <div className="text-xs font-semibold text-slate-200">{route.label}</div>
-                        <div
-                          className={`text-xs font-bold whitespace-nowrap ${
-                            route.netProfit >= 0 ? 'text-emerald-400' : 'text-red-400'
-                          }`}
-                        >
-                          {route.netProfit >= 0 ? '+' : ''}
-                          {route.netProfit.toFixed(2)} {LABELS[route.startCurrency]}
-                        </div>
-                      </div>
-                      <div className="flex justify-between text-[11px] text-slate-400 mt-1">
-                        <span>
-                          {route.type} • {route.totalGold.toLocaleString()}g
-                        </span>
-                        <span>
-                          ROI {route.roiPercent.toFixed(1)}% • ≈{route.profitInExalted.toFixed(1)} Ex
-                        </span>
-                      </div>
-
-                      {isOpen && (
-                        <div className="mt-2.5 pt-2.5 border-t border-slate-800 text-[11px] text-slate-300 space-y-1">
-                          {route.stepsDetail.map((s, i) => (
-                            <div key={i}>{s}</div>
-                          ))}
-                          <div className="pt-1 text-amber-300">
-                            Break-even: {route.breakEvenSellPrice.toFixed(2)}{' '}
-                            {LABELS[route.sellPriceUnit]} | Target (+{targetRoi}%):{' '}
-                            {route.targetSellPrice.toFixed(2)} {LABELS[route.sellPriceUnit]}
-                          </div>
-                        </div>
-                      )}
-                    </div>
-                  );
-                })}
+                <div className="bg-slate-950/60 p-2 rounded-lg">
+                  <span className="text-slate-400 block">Target (+{targetRoi}%) Sell</span>
+                  <span className="font-semibold text-amber-300">
+                    {bestRoute.targetSellPrice.toFixed(2)} {LABELS[bestRoute.sellPriceUnit]}/orb
+                  </span>
+                </div>
               </div>
-            </>
+            </div>
+          ) : (
+            <div className="p-4 rounded-xl bg-slate-900 border border-slate-800 text-xs text-slate-400 text-center">
+              Enter Buy and Sell prices above (&gt; 0.00) to calculate routes.
+            </div>
+          )}
+
+          {/* Ranked List of All Combinations */}
+          {filteredRoutes.length > 0 && (
+            <div className="space-y-2">
+              <h2 className="text-xs font-semibold text-slate-400 uppercase tracking-wider">
+                All Combinations ({filteredRoutes.length})
+              </h2>
+              {filteredRoutes.map((route, idx) => {
+                const isOpen = expandedRouteId === route.id;
+                return (
+                  <div
+                    key={route.id}
+                    onClick={() => setExpandedRouteId(isOpen ? null : route.id)}
+                    className={`p-3 rounded-xl border cursor-pointer transition ${
+                      idx === 0
+                        ? 'bg-slate-900 border-emerald-600/60'
+                        : 'bg-slate-900/70 border-slate-800'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="text-xs font-semibold text-slate-200">{route.label}</div>
+                      <div
+                        className={`text-xs font-bold whitespace-nowrap ${
+                          route.netProfit > 0
+                            ? 'text-emerald-400'
+                            : route.netProfit === 0
+                            ? 'text-slate-400'
+                            : 'text-red-400'
+                        }`}
+                      >
+                        {route.netProfit > 0 ? '+' : ''}
+                        {route.netProfit} {LABELS[route.startCurrency]}
+                      </div>
+                    </div>
+                    <div className="flex justify-between text-[11px] text-slate-400 mt-1">
+                      <span>
+                        {route.type} • {route.totalGold.toLocaleString()}g
+                      </span>
+                      <span>
+                        ROI {route.roiPercent.toFixed(1)}% • ≈{route.profitInExalted.toFixed(1)} Ex
+                      </span>
+                    </div>
+
+                    {isOpen && (
+                      <div className="mt-2.5 pt-2.5 border-t border-slate-800 text-[11px] text-slate-300 space-y-1">
+                        {route.stepsDetail.map((s, i) => (
+                          <div key={i}>{s}</div>
+                        ))}
+                        <div className="pt-1 text-amber-300">
+                          Break-even: {route.breakEvenSellPrice.toFixed(2)} {LABELS[route.sellPriceUnit]} | Target (+
+                          {targetRoi}%): {route.targetSellPrice.toFixed(2)} {LABELS[route.sellPriceUnit]}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
           )}
         </>
       )}
 
-      {/* ================= MODULE 2: WHITE BASES ================= */}
-      {activeTab === 'white' && (
+      {/* ==================== TAB 2: WHITE BASES ==================== */}
+      {activeTab === 'whites' && (
         <div className="space-y-4">
-          <div className="p-3.5 rounded-2xl bg-slate-900 border border-slate-800 flex items-center justify-between gap-3">
+          <div className="flex items-center justify-between bg-slate-900 p-3 rounded-2xl border border-slate-800">
             <div>
-              <p className="text-xs font-semibold text-slate-200">Min Value Filter</p>
-              <p className="text-[11px] text-slate-400">
-                Top 2 white bases per category worth picking up
-              </p>
+              <div className="text-xs font-semibold text-slate-200">Minimum Value Filter</div>
+              <div className="text-[11px] text-slate-400">Show top 2 white bases per category</div>
             </div>
-            <div className="flex items-center gap-1.5">
+            <div className="flex items-center gap-2">
               <input
                 type="number"
+                inputMode="numeric"
                 min={1}
-                step={1}
-                value={minExalted}
-                onChange={(e) => setMinExalted(Math.max(1, Number(e.target.value)))}
-                className="w-16 rounded-lg bg-slate-950 border border-slate-700 px-2 py-1.5 text-sm text-center"
+                value={minWhiteEx}
+                onChange={(e) => setMinWhiteEx(Math.max(1, Number(e.target.value) || 1))}
+                className="w-16 rounded-lg bg-slate-950 border border-slate-700 px-2 py-1.5 text-sm text-right font-mono"
               />
-              <span className="text-xs text-slate-400">Ex</span>
               <button
-                onClick={() => fetchWhiteItems(true, minExalted)}
-                className="px-2.5 py-1.5 rounded-lg bg-amber-500 text-slate-950 text-xs font-bold active:scale-95 transition"
+                onClick={() => fetchWhiteItems(minWhiteEx)}
+                className="px-3 py-1.5 rounded-lg bg-amber-500 text-slate-950 font-bold text-xs active:scale-95 transition"
               >
-                Go
+                Apply
               </button>
             </div>
           </div>
 
           {whiteLoading && (
             <div className="p-6 text-center rounded-xl bg-slate-900 text-sm text-slate-300">
-              Scanning poe.ninja for top white bases...
+              Loading white base values...
             </div>
           )}
 
           {whiteError && (
-            <div className="p-4 rounded-xl bg-red-950/60 border border-red-800 text-sm text-red-200">
+            <div className="p-4 rounded-xl bg-red-950/60 border border-red-800 text-xs text-red-200">
               Error loading white bases: {whiteError}
             </div>
           )}
 
-          {!whiteLoading && !whiteError && (
-            <div className="space-y-4">
-              {whiteCategories.map((cat) => (
-                <div key={cat.id} className="space-y-2.5">
-                  <div className="flex items-center justify-between">
-                    <h2 className="text-xs font-bold uppercase tracking-wider text-amber-400">
-                      {cat.name} (Top 2)
-                    </h2>
-                    <span className="text-[10px] px-2 py-0.5 rounded-full bg-slate-800 text-slate-300">
-                      {cat.mode === 'direct_base_prices'
-                        ? 'Live Base Prices'
-                        : 'Chance Target Hints'}
-                    </span>
-                  </div>
-
-                  {cat.items.length === 0 ? (
-                    <div className="p-4 rounded-xl bg-slate-900 border border-slate-800 text-xs text-slate-400">
-                      No white {cat.name.toLowerCase()} currently found above {minExalted} Exalted.
-                    </div>
-                  ) : (
-                    cat.items.map((item, idx) => (
-                      <div
-                        key={item.name}
-                        className="p-4 rounded-2xl bg-slate-900 border border-slate-800 space-y-2"
-                      >
-                        <div className="flex items-start justify-between gap-2">
-                          <div>
-                            <div className="flex items-center gap-2">
-                              <span className="text-[11px] font-bold px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300">
-                                #{idx + 1}
-                              </span>
-                              <span className="text-sm font-bold text-white">{item.name}</span>
-                            </div>
-                            {item.ilvl && (
-                              <p className="text-[11px] text-slate-400 mt-0.5">
-                                Recommended iLvl {item.ilvl}+
-                                {item.listings ? ` • ${item.listings} listed` : ''}
-                              </p>
-                            )}
-                          </div>
-
-                          <div className="text-right">
-                            {item.exaltedValue !== null ? (
-                              <>
-                                <div className="text-sm font-extrabold text-emerald-400">
-                                  ~{item.exaltedValue} Ex
-                                </div>
-                                {item.divineValue !== null && item.divineValue >= 0.5 && (
-                                  <div className="text-[11px] text-slate-400">
-                                    ({item.divineValue} Div)
-                                  </div>
-                                )}
-                              </>
-                            ) : (
-                              <span className="text-xs font-semibold text-amber-300">
-                                Keep &amp; Check
-                              </span>
-                            )}
-                          </div>
-                        </div>
-
-                        {item.chanceTarget && (
-                          <div className="text-xs bg-slate-950/70 border border-slate-800 rounded-xl px-3 py-2 flex items-center justify-between">
-                            <span className="text-slate-400">Chance Target:</span>
-                            <span className="font-semibold text-amber-300">
-                              {item.chanceTarget}
-                              {item.chanceTargetDiv ? ` (~${item.chanceTargetDiv} Div)` : ''}
-                            </span>
-                          </div>
-                        )}
-
-                        <div className="flex items-center justify-between pt-1">
-                          <span className="text-[10px] text-slate-500">{item.priceSource}</span>
-                          <a
-                            href={item.tradeUrl}
-                            target="_blank"
-                            rel="noreferrer"
-                            className="text-xs font-semibold text-indigo-400 hover:text-indigo-300"
-                          >
-                            Check on Trade2 ↗
-                          </a>
-                        </div>
-                      </div>
-                    ))
-                  )}
-                </div>
-              ))}
+          {!whiteLoading && !whiteError && whiteCategories.length === 0 && (
+            <div className="p-6 text-center rounded-xl bg-slate-900 border border-slate-800 text-xs text-slate-400">
+              No white bases found above {minWhiteEx} Exalted.
             </div>
           )}
+
+          {!whiteLoading &&
+            !whiteError &&
+            whiteCategories.map((cat) => (
+              <div key={cat.category} className="space-y-2">
+                <h2 className="text-xs font-semibold text-amber-400 uppercase tracking-wider">
+                  {cat.category} (Top {cat.items.length})
+                </h2>
+                {cat.items.map((item, idx) => (
+                  <div
+                    key={`${item.name}-${idx}`}
+                    className="p-3.5 rounded-xl bg-slate-900 border border-slate-800 space-y-2"
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <div>
+                        <div className="text-sm font-bold text-white">{item.name}</div>
+                        {item.chanceTarget && (
+                          <div className="text-[11px] text-amber-300">
+                            Chance target: {item.chanceTarget}
+                          </div>
+                        )}
+                      </div>
+                      {typeof item.exaltedValue === 'number' && (
+                        <span className="px-2 py-1 rounded-lg bg-emerald-950/80 border border-emerald-700/60 text-xs font-bold text-emerald-300 whitespace-nowrap">
+                          ~{item.exaltedValue.toFixed(1)} Ex
+                        </span>
+                      )}
+                    </div>
+                    <div className="flex items-center justify-between text-[11px] text-slate-400">
+                      <span>{item.itemLevel ? `iLvl ${item.itemLevel}+` : 'Normal (White) Base'}</span>
+                      {item.tradeUrl && (
+                        <a
+                          href={item.tradeUrl}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="text-sky-400 hover:text-sky-300 font-semibold"
+                        >
+                          Check on Trade2 ↗
+                        </a>
+                      )}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            ))}
         </div>
       )}
     </div>
