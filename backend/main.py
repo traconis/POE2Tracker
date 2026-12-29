@@ -740,7 +740,8 @@ async def get_quick_prices(
 
     resolved_league = league
     primary_currency = "exalted"
-    items: List[Dict[str, Any]] = []
+    raw_items: List[Dict[str, Any]] = []
+    currency_prim_vals: Dict[str, float] = {}
 
     async with httpx.AsyncClient(headers=HEADERS, timeout=15.0, follow_redirects=True) as client:
         try:
@@ -767,14 +768,19 @@ async def get_quick_prices(
             try:
                 res = await client.get(url)
                 if res.status_code != 200:
-                    return label, None, []
+                    return api_type, None, [], {}
                 data = res.json()
                 prim = (data.get("core") or {}).get("primary")
+                prim_norm = normalize_currency(prim)
 
                 meta_by_id: Dict[str, Dict[str, Any]] = {}
                 for obj in (data.get("items") or []) + ((data.get("core") or {}).get("items") or []):
                     if isinstance(obj, dict) and obj.get("id"):
                         meta_by_id[str(obj["id"])] = obj
+
+                local_curr_vals: Dict[str, float] = {}
+                if prim_norm:
+                    local_curr_vals[prim_norm] = 1.0
 
                 cat_items = []
                 for line in data.get("lines") or []:
@@ -785,12 +791,16 @@ async def get_quick_prices(
                         continue
                     meta = meta_by_id.get(item_id, {})
                     name = str(meta.get("name") or item_id).strip()
+                    price = _to_float(line.get("primaryValue"))
+
+                    if api_type == "Currency" and price > 0:
+                        norm = normalize_currency(item_id) or normalize_currency(name)
+                        if norm:
+                            local_curr_vals[norm] = price
 
                     # Skip Mirror of Kalandra
                     if "mirror of kalandra" in name.lower():
                         continue
-
-                    price = _to_float(line.get("primaryValue"))
                     if price <= 0:
                         continue
 
@@ -803,31 +813,54 @@ async def get_quick_prices(
                             "id": f"{api_type}-{item_id}",
                             "name": name,
                             "category": label,
-                            "price": round(price, 2) if price >= 1 else round(price, 3),
+                            "rawPrice": price,
                             "volume": int(round(_to_float(line.get("volumePrimaryValue")))),
                             "icon": icon,
                         }
                     )
-                return label, prim, cat_items
+                return api_type, prim, cat_items, local_curr_vals
             except Exception:
-                return label, None, []
+                return api_type, None, [], {}
 
         results = await asyncio.gather(
             *(fetch_category(api_type, label) for api_type, label in QUICK_PRICE_CATEGORIES)
         )
 
-        for _, prim, cat_items in results:
+        for _, prim, cat_items, local_curr_vals in results:
             if prim:
                 primary_currency = str(prim).lower()
-            items.extend(cat_items)
+            currency_prim_vals.update(local_curr_vals)
+            raw_items.extend(cat_items)
 
-    # Sort ascending by price
-    items.sort(key=lambda x: x["price"])
+    ex_unit = currency_prim_vals.get("exalted", 1.0)
+    div_unit = currency_prim_vals.get("divine", 300.0 * ex_unit)
+
+    items: List[Dict[str, Any]] = []
+    for item in raw_items:
+        raw_p = item["rawPrice"]
+        price_ex = raw_p / ex_unit if ex_unit > 0 else raw_p
+        price_div = raw_p / div_unit if div_unit > 0 else 0.0
+
+        items.append(
+            {
+                "id": item["id"],
+                "name": item["name"],
+                "category": item["category"],
+                "priceEx": round(price_ex, 2),
+                "priceDiv": round(price_div, 4),
+                "volume": item["volume"],
+                "icon": item["icon"],
+            }
+        )
+
+    # Sort descending (most expensive first)
+    items.sort(key=lambda x: x["priceEx"], reverse=True)
 
     payload = {
         "league": resolved_league,
         "updatedAt": datetime.now(timezone.utc).strftime("%H:%M:%S UTC"),
         "primaryCurrency": primary_currency,
+        "divineInExalted": round(div_unit / ex_unit, 1) if ex_unit > 0 else 0,
         "items": items,
     }
 
