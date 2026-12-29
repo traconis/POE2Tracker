@@ -795,7 +795,7 @@ export default function App() {
               White Bases
             </button>
           </div>
-
+        </div>
       </header>
 
       {/* ==================== TAB 0: MARKET FLIPS SCANNER ==================== */}
