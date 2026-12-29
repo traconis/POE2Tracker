@@ -2,7 +2,8 @@ import { FormEvent, useEffect, useMemo, useState } from 'react';
 import { MarketFlips } from './MarketFlips';
 
 type BaseCurrency = 'exalted' | 'chaos' | 'vaal' | 'divine';
-type TabMode = 'flips' | 'whites';
+type TabMode = 'scanner' | 'flips' | 'whites';
+
 
 interface BuySell {
   buy: number;
@@ -281,7 +282,7 @@ export default function App() {
   const [authLoading, setAuthLoading] = useState<boolean>(false);
   const [authError, setAuthError] = useState<string | null>(null);
 
-  const [activeTab, setActiveTab] = useState<TabMode>('flips');
+  const [activeTab, setActiveTab] = useState<TabMode>('scanner');
 
   // Load saved manual prices first so iPhone reloads never wipe user edits
   const savedInitial = useMemo(() => {
@@ -760,25 +761,51 @@ export default function App() {
         </div>
       </header>
 
-      {/* Main Module Tabs */}
-      <div className="grid grid-cols-2 gap-1.5 bg-slate-900 p-1 rounded-xl border border-slate-800">
-        <button
-          onClick={() => setActiveTab('flips')}
-          className={`py-2 rounded-lg text-xs font-bold transition ${
-            activeTab === 'flips' ? 'bg-amber-500 text-slate-950' : 'text-slate-400'
-          }`}
-        >
-          Currency Flips
-        </button>
-        <button
-          onClick={() => setActiveTab('whites')}
-          className={`py-2 rounded-lg text-xs font-bold transition ${
-            activeTab === 'whites' ? 'bg-amber-500 text-slate-950' : 'text-slate-400'
-          }`}
-        >
-          White Bases (&gt;{minWhiteEx} Ex)
-        </button>
-      </div>
+        {/* Center/Right Controls on Desktop + Tabs on Mobile */}
+        <div className="flex items-center gap-3">
+          <div className="grid grid-cols-3 gap-1.5 bg-slate-900 p-1 rounded-xl border border-slate-800 w-full lg:w-96">
+            <button
+              onClick={() => setActiveTab('scanner')}
+              className={`py-2 lg:py-1.5 rounded-lg text-xs font-bold transition ${
+                activeTab === 'scanner'
+                  ? 'bg-amber-500 text-slate-950 shadow-sm'
+                  : 'text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              Market Flips
+            </button>
+            <button
+              onClick={() => setActiveTab('flips')}
+              className={`py-2 lg:py-1.5 rounded-lg text-xs font-bold transition ${
+                activeTab === 'flips'
+                  ? 'bg-amber-500 text-slate-950 shadow-sm'
+                  : 'text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              Calculator
+            </button>
+            <button
+              onClick={() => setActiveTab('whites')}
+              className={`py-2 lg:py-1.5 rounded-lg text-xs font-bold transition ${
+                activeTab === 'whites'
+                  ? 'bg-amber-500 text-slate-950 shadow-sm'
+                  : 'text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              White Bases
+            </button>
+          </div>
+
+      </header>
+
+      {/* ==================== TAB 0: MARKET FLIPS SCANNER ==================== */}
+      {activeTab === 'scanner' && (
+        <MarketFlips
+          apiUrl={API_URL}
+          token={token}
+          onUnauthorized={() => handleLogout('Session expired. Please enter your PIN.')}
+        />
+      )}
 
       {/* ==================== TAB 1: CURRENCY FLIPS ==================== */}
       {activeTab === 'flips' && activeTarget && (
