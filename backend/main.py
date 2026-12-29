@@ -1,5 +1,6 @@
 import hashlib
 import hmac
+import math
 import os
 import time
 from datetime import datetime, timezone
@@ -29,7 +30,7 @@ TOKEN_TTL_SECONDS = 60 * 60 * 24 * 30  # 30 days
 CACHE_TTL_SECONDS = 120
 
 _rates_cache: Dict[str, Any] = {"timestamp": 0, "data": None}
-_flips_cache: Dict[str, Any] = {"timestamp": 0, "data": None}
+_flips_cache: Dict[str, Any] = {"key": None, "timestamp": 0, "data": None}
 _white_cache: Dict[str, Dict[str, Any]] = {}
 
 
@@ -149,33 +150,41 @@ def round_rate(val: float) -> float:
     return round(val, 4) if val < 10 else round(val, 2)
 
 
-def _classify_liquidity(max_size: int) -> str:
-    if max_size >= 500:
+def _classify_liquidity(volume: int) -> str:
+    if volume >= 500:
         return "Deep"
-    if max_size >= 100:
+    if volume >= 100:
         return "Medium"
     return "Thin"
 
 
-def _resolve_scout_league(leagues: Any, preferred_league: str) -> str:
+def _resolve_scout_league_meta(leagues: Any, preferred_league: str) -> Tuple[str, float, float]:
+    """Returns (league_name, divine_in_ex, chaos_in_ex)."""
     if isinstance(leagues, list) and leagues:
-        names = [
+        dicts = [l for l in leagues if isinstance(l, dict)]
+        chosen = next(
             (
-                l.get("Value")
-                or l.get("value")
-                or l.get("Name")
-                or l.get("name")
-                or l.get("ShortName")
-                or l.get("id")
+                l
+                for l in dicts
+                if preferred_league.lower()
+                in str(l.get("Value") or l.get("value") or l.get("Name") or l.get("name") or "").lower()
+            ),
+            dicts[0] if dicts else None,
+        )
+        if chosen:
+            name = str(
+                chosen.get("Value")
+                or chosen.get("value")
+                or chosen.get("Name")
+                or chosen.get("name")
+                or chosen.get("ShortName")
+                or preferred_league
             )
-            if isinstance(l, dict)
-            else str(l)
-            for l in leagues
-        ]
-        names = [str(n) for n in names if n]
-        if names:
-            return next((n for n in names if preferred_league.lower() in n.lower()), names[0])
-    return preferred_league
+            div_ex = _to_float(chosen.get("DivinePrice") or chosen.get("divinePrice"))
+            div_chaos = _to_float(chosen.get("ChaosDivinePrice") or chosen.get("chaosDivinePrice"))
+            chaos_ex = (div_ex / div_chaos) if (div_ex > 0 and div_chaos > 0) else 0.0
+            return name, div_ex, chaos_ex
+    return preferred_league, 0.0, 0.0
 
 
 async def fetch_poe2scout_pairs(
@@ -183,7 +192,7 @@ async def fetch_poe2scout_pairs(
 ) -> Tuple[str, Dict[Tuple[str, str], float]]:
     leagues_res = await client.get("https://api.poe2scout.com/poe2/Leagues")
     leagues_res.raise_for_status()
-    league_name = _resolve_scout_league(leagues_res.json(), preferred_league)
+    league_name, _, _ = _resolve_scout_league_meta(leagues_res.json(), preferred_league)
 
     encoded = quote(league_name, safe="")
     pairs_res = await client.get(
@@ -210,8 +219,8 @@ async def fetch_poe2scout_pairs(
         if not isinstance(d1, dict) or not isinstance(d2, dict):
             continue
 
-        p1 = _to_float(d1.get("PairPrice") or d1.get("pairPrice") or d1.get("RelativePrice") or d1.get("relativePrice") or d1.get("relative_price"))
-        p2 = _to_float(d2.get("PairPrice") or d2.get("pairPrice") or d2.get("RelativePrice") or d2.get("relativePrice") or d2.get("relative_price"))
+        p1 = _to_float(d1.get("PairPrice") or d1.get("pairPrice"))
+        p2 = _to_float(d2.get("PairPrice") or d2.get("pairPrice"))
         if p1 <= 0 or p2 <= 0:
             v1 = _to_float(d1.get("VolumeTraded") or d1.get("volumeTraded") or d1.get("volume_traded"))
             v2 = _to_float(d2.get("VolumeTraded") or d2.get("volumeTraded") or d2.get("volume_traded"))
@@ -391,12 +400,22 @@ async def get_currency_rates(
 @app.get("/api/flips", dependencies=[Depends(require_auth)])
 async def get_market_flips(
     league: str = "Conquerors of Wraeclast",
-    min_roi: float = 5.0,
-    min_size: int = 10,
+    max_divines: float = 3.0,   # Hard bankroll cap (2-3 Divines max)
+    min_roi: float = 2.0,
+    max_roi: float = 80.0,      # Filter obvious stale/bad outlier pairs
+    min_volume: int = 50,       # Skip illiquid noise
+    debug: bool = False,        # Visit /api/flips?debug=true to inspect raw poe2scout keys
     force: bool = False,
 ):
+    cache_key = f"{league}:{max_divines}:{min_roi}:{max_roi}:{min_volume}"
     now = time.time()
-    if not force and _flips_cache["data"] and (now - _flips_cache["timestamp"] < CACHE_TTL_SECONDS):
+    if (
+        not force
+        and not debug
+        and _flips_cache.get("key") == cache_key
+        and _flips_cache.get("data")
+        and (now - _flips_cache["timestamp"] < CACHE_TTL_SECONDS)
+    ):
         return {"cached": True, **_flips_cache["data"]}
 
     try:
@@ -407,7 +426,7 @@ async def get_market_flips(
                     status_code=502,
                     detail=f"poe2scout /Leagues returned HTTP {leagues_res.status_code}",
                 )
-            league_name = _resolve_scout_league(leagues_res.json(), league)
+            league_name, div_ex, chaos_ex = _resolve_scout_league_meta(leagues_res.json(), league)
 
             encoded = quote(league_name, safe="")
             pairs_res = await client.get(
@@ -432,7 +451,13 @@ async def get_market_flips(
             status_code=502, detail=f"poe2scout fetch failed: {type(e).__name__}: {str(e)}"
         )
 
+    # Anchor base rates to /Leagues rather than noisy SnapshotPairs
     base_to_ex: Dict[str, float] = {"exalted": 1.0}
+    if div_ex > 0:
+        base_to_ex["divine"] = div_ex
+    if chaos_ex > 0:
+        base_to_ex["chaos"] = chaos_ex
+
     base_icons: Dict[str, str] = {}
     item_quotes: Dict[str, Dict[str, Dict[str, Any]]] = {}
 
@@ -441,7 +466,14 @@ async def get_market_flips(
             s = str(obj or "").strip()
             return s.lower(), s, ""
         raw_id = str(
-            obj.get("ApiId") or obj.get("apiId") or obj.get("api_id") or obj.get("Id") or obj.get("id") or obj.get("Text") or obj.get("text") or ""
+            obj.get("ApiId")
+            or obj.get("apiId")
+            or obj.get("api_id")
+            or obj.get("Id")
+            or obj.get("id")
+            or obj.get("Text")
+            or obj.get("text")
+            or ""
         ).strip()
         name = str(
             obj.get("Text") or obj.get("text") or obj.get("Name") or obj.get("name") or raw_id
@@ -472,8 +504,9 @@ async def get_market_flips(
         v1 = _to_float(d1.get("VolumeTraded") or d1.get("volumeTraded") or d1.get("volume_traded"))
         v2 = _to_float(d2.get("VolumeTraded") or d2.get("volumeTraded") or d2.get("volume_traded"))
 
-        p1 = _to_float(d1.get("PairPrice") or d1.get("pairPrice") or d1.get("RelativePrice") or d1.get("relativePrice") or d1.get("relative_price"))
-        p2 = _to_float(d2.get("PairPrice") or d2.get("pairPrice") or d2.get("RelativePrice") or d2.get("relativePrice") or d2.get("relative_price"))
+        # Prefer PairPrice only (avoid RelativePrice, which may be Exalted-denominated)
+        p1 = _to_float(d1.get("PairPrice") or d1.get("pairPrice"))
+        p2 = _to_float(d2.get("PairPrice") or d2.get("pairPrice"))
         if (p1 <= 0 or p2 <= 0) and v1 > 0 and v2 > 0:
             p1 = v2 / v1
             p2 = v1 / v2
@@ -485,25 +518,32 @@ async def get_market_flips(
         if norm2 in ("divine", "chaos", "exalted") and icon2:
             base_icons[norm2] = icon2
 
-        if norm1 in ("divine", "chaos") and norm2 == "exalted":
-            base_to_ex[norm1] = p1
-        elif norm2 in ("divine", "chaos") and norm1 == "exalted":
-            base_to_ex[norm2] = p2
+        if norm1 == "divine" and norm2 == "exalted" and "divine" not in base_to_ex:
+            base_to_ex["divine"] = p1
+        elif norm2 == "divine" and norm1 == "exalted" and "divine" not in base_to_ex:
+            base_to_ex["divine"] = p2
+        elif norm1 == "chaos" and norm2 == "exalted" and "chaos" not in base_to_ex:
+            base_to_ex["chaos"] = p1
+        elif norm2 == "chaos" and norm1 == "exalted" and "chaos" not in base_to_ex:
+            base_to_ex["chaos"] = p2
 
-        if norm2 in ("divine", "chaos", "exalted"):
+        if norm2 in ("divine", "chaos", "exalted") and int(v1) >= min_volume:
             item_quotes.setdefault(id1, {})[norm2] = {
                 "name": name1,
                 "icon": icon1,
                 "price": p1,
                 "volume": int(v1),
             }
-        if norm1 in ("divine", "chaos", "exalted"):
+        if norm1 in ("divine", "chaos", "exalted") and int(v2) >= min_volume:
             item_quotes.setdefault(id2, {})[norm1] = {
                 "name": name2,
                 "icon": icon2,
                 "price": p2,
                 "volume": int(v2),
             }
+
+    div_rate = base_to_ex.get("divine", 0.0)
+    max_budget_ex = max_divines * div_rate if div_rate > 0 else float("inf")
 
     flips: List[Dict[str, Any]] = []
     for item_id, quotes in item_quotes.items():
@@ -519,22 +559,30 @@ async def get_market_flips(
                 buy_q = quotes[buy_base]
                 sell_q = quotes[sell_base]
 
-                cost_ex = buy_q["price"] * base_to_ex[buy_base]
-                rev_ex = sell_q["price"] * base_to_ex[sell_base]
-                if cost_ex <= 0 or rev_ex <= cost_ex:
+                unit_cost_ex = buy_q["price"] * base_to_ex[buy_base]
+                unit_rev_ex = sell_q["price"] * base_to_ex[sell_base]
+                if unit_cost_ex <= 0 or unit_rev_ex <= unit_cost_ex:
                     continue
 
-                roi = ((rev_ex - cost_ex) / cost_ex) * 100.0
-                if roi < min_roi:
+                # Cap position size to BOTH market volume AND your 2-3 Divine max budget
+                budget_cap_qty = int(math.floor(max_budget_ex / unit_cost_ex))
+                max_size = min(buy_q["volume"], sell_q["volume"], budget_cap_qty)
+                if max_size < 1:
                     continue
 
-                max_size = min(buy_q["volume"], sell_q["volume"])
-                if max_size < min_size:
+                # Apply strict whole-orb rounding at buy & sell steps
+                spend_buy_orbs = math.ceil(max_size * buy_q["price"] - 1e-9)
+                recv_sell_orbs = math.floor(max_size * sell_q["price"] + 1e-9)
+
+                total_cost_ex = spend_buy_orbs * base_to_ex[buy_base]
+                total_rev_ex = recv_sell_orbs * base_to_ex[sell_base]
+                total_profit_ex = round(total_rev_ex - total_cost_ex)
+                if total_cost_ex <= 0 or total_profit_ex <= 0:
                     continue
 
-                profit_per_unit_ex = rev_ex - cost_ex
-                total_profit_ex = round(profit_per_unit_ex * max_size)
-                min_roi_est = max(0.0, round(roi * 0.25, 1))
+                roi = ((total_rev_ex - total_cost_ex) / total_cost_ex) * 100.0
+                if roi < min_roi or roi > max_roi:
+                    continue
 
                 flips.append(
                     {
@@ -548,21 +596,28 @@ async def get_market_flips(
                         "sellCurrencyIcon": base_icons.get(sell_base, ""),
                         "sellPrice": round(sell_q["price"], 3) if sell_q["price"] < 10 else round(sell_q["price"], 2),
                         "roiPercent": round(roi, 1),
-                        "minRoiPercent": min_roi_est,
+                        "minRoiPercent": max(0.0, round(roi - 3.0, 1)),
                         "maxSize": max_size,
                         "profitEx": total_profit_ex,
-                        "liquidity": _classify_liquidity(max_size),
+                        "liquidity": _classify_liquidity(min(buy_q["volume"], sell_q["volume"])),
                     }
                 )
 
     flips.sort(key=lambda x: x["profitEx"], reverse=True)
 
-    payload = {
+    payload: Dict[str, Any] = {
         "league": league_name,
         "updatedAt": datetime.now(timezone.utc).strftime("%H:%M:%S UTC"),
         "divineInExalted": round(base_to_ex.get("divine", 0), 2),
+        "chaosInExalted": round(base_to_ex.get("chaos", 0), 2),
+        "maxDivines": max_divines,
         "flips": flips[:50],
     }
+    if debug:
+        payload["rawSample"] = raw_pairs[:2]
+        return {"cached": False, **payload}
+
+    _flips_cache["key"] = cache_key
     _flips_cache["timestamp"] = now
     _flips_cache["data"] = payload
     return {"cached": False, **payload}
