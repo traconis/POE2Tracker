@@ -138,7 +138,7 @@ def normalize_currency(raw: Optional[str]) -> Optional[str]:
 def extract_id(obj: Any) -> Optional[str]:
     if not isinstance(obj, dict):
         return normalize_currency(str(obj) if obj else None)
-    for field in ("apiId", "api_id", "id", "detailsId", "text", "name"):
+    for field in ("ApiId", "apiId", "api_id", "Id", "id", "detailsId", "Text", "text", "Name", "name"):
         norm = normalize_currency(obj.get(field))
         if norm:
             return norm
@@ -157,23 +157,33 @@ def _classify_liquidity(max_size: int) -> str:
     return "Thin"
 
 
+def _resolve_scout_league(leagues: Any, preferred_league: str) -> str:
+    if isinstance(leagues, list) and leagues:
+        names = [
+            (
+                l.get("Value")
+                or l.get("value")
+                or l.get("Name")
+                or l.get("name")
+                or l.get("ShortName")
+                or l.get("id")
+            )
+            if isinstance(l, dict)
+            else str(l)
+            for l in leagues
+        ]
+        names = [str(n) for n in names if n]
+        if names:
+            return next((n for n in names if preferred_league.lower() in n.lower()), names[0])
+    return preferred_league
+
+
 async def fetch_poe2scout_pairs(
     client: httpx.AsyncClient, preferred_league: str
 ) -> Tuple[str, Dict[Tuple[str, str], float]]:
     leagues_res = await client.get("https://api.poe2scout.com/poe2/Leagues")
     leagues_res.raise_for_status()
-    leagues = leagues_res.json()
-
-    league_name = preferred_league
-    if isinstance(leagues, list) and leagues:
-        names = [
-            (l.get("value") or l.get("name") or l.get("id") or str(l))
-            if isinstance(l, dict)
-            else str(l)
-            for l in leagues
-        ]
-        match = next((n for n in names if preferred_league.lower() in n.lower()), None)
-        league_name = match or names[0]
+    league_name = _resolve_scout_league(leagues_res.json(), preferred_league)
 
     encoded = quote(league_name, safe="")
     pairs_res = await client.get(
@@ -190,21 +200,21 @@ async def fetch_poe2scout_pairs(
     for p in raw_pairs:
         if not isinstance(p, dict):
             continue
-        c1 = extract_id(p.get("currencyOne") or p.get("currency_one"))
-        c2 = extract_id(p.get("currencyTwo") or p.get("currency_two"))
+        c1 = extract_id(p.get("CurrencyOne") or p.get("currencyOne") or p.get("currency_one"))
+        c2 = extract_id(p.get("CurrencyTwo") or p.get("currencyTwo") or p.get("currency_two"))
         if not c1 or not c2 or c1 == c2:
             continue
 
-        d1 = p.get("currencyOneData") or p.get("currency_one_data") or {}
-        d2 = p.get("currencyTwoData") or p.get("currency_two_data") or {}
+        d1 = p.get("CurrencyOneData") or p.get("currencyOneData") or p.get("currency_one_data") or {}
+        d2 = p.get("CurrencyTwoData") or p.get("currencyTwoData") or p.get("currency_two_data") or {}
         if not isinstance(d1, dict) or not isinstance(d2, dict):
             continue
 
-        p1 = _to_float(d1.get("pairPrice") or d1.get("relativePrice") or d1.get("relative_price"))
-        p2 = _to_float(d2.get("pairPrice") or d2.get("relativePrice") or d2.get("relative_price"))
+        p1 = _to_float(d1.get("PairPrice") or d1.get("pairPrice") or d1.get("RelativePrice") or d1.get("relativePrice") or d1.get("relative_price"))
+        p2 = _to_float(d2.get("PairPrice") or d2.get("pairPrice") or d2.get("RelativePrice") or d2.get("relativePrice") or d2.get("relative_price"))
         if p1 <= 0 or p2 <= 0:
-            v1 = _to_float(d1.get("volumeTraded") or d1.get("volume_traded"))
-            v2 = _to_float(d2.get("volumeTraded") or d2.get("volume_traded"))
+            v1 = _to_float(d1.get("VolumeTraded") or d1.get("volumeTraded") or d1.get("volume_traded"))
+            v2 = _to_float(d2.get("VolumeTraded") or d2.get("volumeTraded") or d2.get("volume_traded"))
             if v1 > 0 and v2 > 0:
                 p1 = v2 / v1
                 p2 = v1 / v2
@@ -397,17 +407,7 @@ async def get_market_flips(
                     status_code=502,
                     detail=f"poe2scout /Leagues returned HTTP {leagues_res.status_code}",
                 )
-            leagues = leagues_res.json()
-
-            league_name = league
-            if isinstance(leagues, list) and leagues:
-                names = [
-                    (l.get("value") or l.get("name") or l.get("id") or str(l))
-                    if isinstance(l, dict)
-                    else str(l)
-                    for l in leagues
-                ]
-                league_name = next((n for n in names if league.lower() in n.lower()), names[0])
+            league_name = _resolve_scout_league(leagues_res.json(), league)
 
             encoded = quote(league_name, safe="")
             pairs_res = await client.get(
@@ -441,19 +441,23 @@ async def get_market_flips(
             s = str(obj or "").strip()
             return s.lower(), s, ""
         raw_id = str(
-            obj.get("apiId") or obj.get("api_id") or obj.get("id") or obj.get("text") or ""
+            obj.get("ApiId") or obj.get("apiId") or obj.get("api_id") or obj.get("Id") or obj.get("id") or obj.get("Text") or obj.get("text") or ""
         ).strip()
-        name = str(obj.get("text") or obj.get("name") or raw_id).strip()
-        icon = str(obj.get("iconUrl") or obj.get("icon_url") or obj.get("image") or "").strip()
+        name = str(
+            obj.get("Text") or obj.get("text") or obj.get("Name") or obj.get("name") or raw_id
+        ).strip()
+        icon = str(
+            obj.get("IconUrl") or obj.get("iconUrl") or obj.get("icon_url") or obj.get("image") or ""
+        ).strip()
         return raw_id.lower(), name, icon
 
     for p in raw_pairs:
         if not isinstance(p, dict):
             continue
-        c1_obj = p.get("currencyOne") or p.get("currency_one") or {}
-        c2_obj = p.get("currencyTwo") or p.get("currency_two") or {}
-        d1 = p.get("currencyOneData") or p.get("currency_one_data") or {}
-        d2 = p.get("currencyTwoData") or p.get("currency_two_data") or {}
+        c1_obj = p.get("CurrencyOne") or p.get("currencyOne") or p.get("currency_one") or {}
+        c2_obj = p.get("CurrencyTwo") or p.get("currencyTwo") or p.get("currency_two") or {}
+        d1 = p.get("CurrencyOneData") or p.get("currencyOneData") or p.get("currency_one_data") or {}
+        d2 = p.get("CurrencyTwoData") or p.get("currencyTwoData") or p.get("currency_two_data") or {}
         if not isinstance(d1, dict) or not isinstance(d2, dict):
             continue
 
@@ -465,11 +469,11 @@ async def get_market_flips(
         norm1 = normalize_currency(id1) or normalize_currency(name1)
         norm2 = normalize_currency(id2) or normalize_currency(name2)
 
-        v1 = _to_float(d1.get("volumeTraded") or d1.get("volume_traded"))
-        v2 = _to_float(d2.get("volumeTraded") or d2.get("volume_traded"))
+        v1 = _to_float(d1.get("VolumeTraded") or d1.get("volumeTraded") or d1.get("volume_traded"))
+        v2 = _to_float(d2.get("VolumeTraded") or d2.get("volumeTraded") or d2.get("volume_traded"))
 
-        p1 = _to_float(d1.get("pairPrice") or d1.get("relativePrice") or d1.get("relative_price"))
-        p2 = _to_float(d2.get("pairPrice") or d2.get("relativePrice") or d2.get("relative_price"))
+        p1 = _to_float(d1.get("PairPrice") or d1.get("pairPrice") or d1.get("RelativePrice") or d1.get("relativePrice") or d1.get("relative_price"))
+        p2 = _to_float(d2.get("PairPrice") or d2.get("pairPrice") or d2.get("RelativePrice") or d2.get("relativePrice") or d2.get("relative_price"))
         if (p1 <= 0 or p2 <= 0) and v1 > 0 and v2 > 0:
             p1 = v2 / v1
             p2 = v1 / v2
