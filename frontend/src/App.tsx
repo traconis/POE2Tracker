@@ -1,4 +1,5 @@
 import { FormEvent, useEffect, useMemo, useState } from 'react';
+import { MarketFlips } from './MarketFlips';
 
 type BaseCurrency = 'exalted' | 'chaos' | 'vaal' | 'divine';
 type TabMode = 'flips' | 'whites';
