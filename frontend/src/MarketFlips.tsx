@@ -61,11 +61,10 @@ export function MarketFlips({
         onUnauthorized();
         return;
       }
-            if (!res.ok) {
+      if (!res.ok) {
         const errBody = await res.json().catch(() => ({}));
         throw new Error(errBody.detail || `HTTP ${res.status}`);
       }
-
       const data = await res.json();
       setFlips(data.flips || []);
       setUpdatedAt(data.updatedAt || '');
@@ -134,111 +133,123 @@ export function MarketFlips({
 
       {/* Flip Cards */}
       <div className="space-y-3.5">
-        {visibleFlips.map((flip) => (
-          <div
-            key={flip.id}
-            className="rounded-2xl bg-[#121518] border border-zinc-800/90 p-4 space-y-3.5 shadow-lg"
-          >
-            {/* Top Row: Icon + Name + Green ROI Badge */}
-            <div className="flex items-center justify-between gap-3">
-              <div className="flex items-center gap-3 min-w-0">
-                {flip.icon ? (
-                  <img
-                    src={flip.icon}
-                    alt={flip.name}
-                    className="w-9 h-9 object-contain shrink-0"
-                  />
-                ) : (
-                  <div className="w-9 h-9 rounded-lg bg-zinc-800 shrink-0" />
-                )}
-                <h3 className="text-base font-bold text-white truncate">{flip.name}</h3>
-              </div>
+        {visibleFlips.map((flip) => {
+          const perUnitProfit = flip.maxSize > 0 ? flip.profitEx / flip.maxSize : 0;
 
-              <div className="shrink-0 px-3 py-1.5 rounded-xl bg-emerald-950/60 border border-emerald-700/50 text-right">
-                <div className="text-sm font-extrabold text-emerald-400 tabular-nums leading-tight">
-                  +{flip.roiPercent.toFixed(1)}%
-                </div>
-                <div className="text-[11px] font-medium text-emerald-400/75 tabular-nums">
-                  ≥ +{flip.minRoiPercent.toFixed(1)}%
-                </div>
-              </div>
-            </div>
-
-            {/* Middle Inset Box: BUY -> SELL */}
-            <div className="rounded-xl bg-[#090b0d] border border-zinc-800/70 px-4 py-3 grid grid-cols-[1fr_auto_1fr] items-center gap-2">
-              <div className="flex flex-col items-center">
-                <span className="text-[10px] font-semibold uppercase tracking-wider text-zinc-500 mb-1">
-                  BUY
-                </span>
-                <div className="flex items-center gap-1.5">
-                  {flip.buyCurrencyIcon ? (
+          return (
+            <div
+              key={flip.id}
+              className="rounded-2xl bg-[#121518] border border-zinc-800/90 p-4 space-y-3.5 shadow-lg"
+            >
+              {/* Top Row: Icon + Name + Green ROI Badge */}
+              <div className="flex items-center justify-between gap-3">
+                <div className="flex items-center gap-3 min-w-0">
+                  {flip.icon ? (
                     <img
-                      src={flip.buyCurrencyIcon}
-                      alt={flip.buyCurrency}
-                      className="w-5 h-5 object-contain"
+                      src={flip.icon}
+                      alt={flip.name}
+                      className="w-9 h-9 object-contain shrink-0"
                     />
                   ) : (
-                    <span className="text-xs text-zinc-400">{CURRENCY_SHORT[flip.buyCurrency]}</span>
+                    <div className="w-9 h-9 rounded-lg bg-zinc-800 shrink-0" />
                   )}
-                  <span className="text-base font-bold text-white tabular-nums">
-                    {flip.buyPrice}
-                  </span>
+                  <h3 className="text-base font-bold text-white truncate">{flip.name}</h3>
+                </div>
+
+                <div className="shrink-0 px-3 py-1.5 rounded-xl bg-emerald-950/60 border border-emerald-700/50 text-right">
+                  <div className="text-sm font-extrabold text-emerald-400 tabular-nums leading-tight">
+                    +{flip.roiPercent.toFixed(1)}%
+                  </div>
+                  <div className="text-[11px] font-medium text-emerald-400/75 tabular-nums">
+                    ≥ +{flip.minRoiPercent.toFixed(1)}%
+                  </div>
                 </div>
               </div>
 
-              <span className="text-sky-400 text-lg font-bold">→</span>
+              {/* Middle Inset Box: BUY -> SELL */}
+              <div className="rounded-xl bg-[#090b0d] border border-zinc-800/70 px-4 py-3 grid grid-cols-[1fr_auto_1fr] items-center gap-2">
+                <div className="flex flex-col items-center">
+                  <span className="text-[10px] font-semibold uppercase tracking-wider text-zinc-500 mb-1">
+                    BUY
+                  </span>
+                  <div className="flex items-center gap-1.5">
+                    {flip.buyCurrencyIcon ? (
+                      <img
+                        src={flip.buyCurrencyIcon}
+                        alt={flip.buyCurrency}
+                        className="w-5 h-5 object-contain"
+                      />
+                    ) : (
+                      <span className="text-xs text-zinc-400">{CURRENCY_SHORT[flip.buyCurrency]}</span>
+                    )}
+                    <span className="text-base font-bold text-white tabular-nums">
+                      {flip.buyPrice}
+                    </span>
+                  </div>
+                </div>
 
-              <div className="flex flex-col items-center">
-                <span className="text-[10px] font-semibold uppercase tracking-wider text-zinc-500 mb-1">
-                  SELL
+                <span className="text-sky-400 text-lg font-bold">→</span>
+
+                <div className="flex flex-col items-center">
+                  <span className="text-[10px] font-semibold uppercase tracking-wider text-zinc-500 mb-1">
+                    SELL
+                  </span>
+                  <div className="flex items-center gap-1.5">
+                    {flip.sellCurrencyIcon ? (
+                      <img
+                        src={flip.sellCurrencyIcon}
+                        alt={flip.sellCurrency}
+                        className="w-5 h-5 object-contain"
+                      />
+                    ) : (
+                      <span className="text-xs text-zinc-400">{CURRENCY_SHORT[flip.sellCurrency]}</span>
+                    )}
+                    <span className="text-base font-bold text-white tabular-nums">
+                      {flip.sellPrice}
+                    </span>
+                  </div>
+                </div>
+              </div>
+
+              {/* Footer Row: MAX SIZE + PROFIT (STACK) + 1 UNIT + Liquidity Pill */}
+              <div className="flex items-end justify-between gap-2 pt-0.5">
+                <div className="flex items-center gap-4 sm:gap-6">
+                  <div>
+                    <div className="text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
+                      MAX SIZE
+                    </div>
+                    <div className="text-sm font-bold text-zinc-100 tabular-nums">
+                      {flip.maxSize.toLocaleString()}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
+                      PROFIT
+                    </div>
+                    <div className="text-sm font-bold text-zinc-100 tabular-nums">
+                      {flip.profitEx.toLocaleString()} ex
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
+                      1 UNIT
+                    </div>
+                    <div className="text-sm font-bold text-emerald-400 tabular-nums">
+                      {perUnitProfit.toFixed(1)} ex
+                    </div>
+                  </div>
+                </div>
+
+                <span
+                  className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full border text-xs font-semibold shrink-0 ${LIQUIDITY_STYLES[flip.liquidity]}`}
+                >
+                  <span className={`w-2 h-2 rounded-full ${DOT_STYLES[flip.liquidity]}`} />
+                  {flip.liquidity}
                 </span>
-                <div className="flex items-center gap-1.5">
-                  {flip.sellCurrencyIcon ? (
-                    <img
-                      src={flip.sellCurrencyIcon}
-                      alt={flip.sellCurrency}
-                      className="w-5 h-5 object-contain"
-                    />
-                  ) : (
-                    <span className="text-xs text-zinc-400">{CURRENCY_SHORT[flip.sellCurrency]}</span>
-                  )}
-                  <span className="text-base font-bold text-white tabular-nums">
-                    {flip.sellPrice}
-                  </span>
-                </div>
               </div>
             </div>
-
-            {/* Footer Row: MAX SIZE + PROFIT + Liquidity Pill */}
-            <div className="flex items-end justify-between gap-2 pt-0.5">
-              <div className="flex items-center gap-6">
-                <div>
-                  <div className="text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
-                    MAX SIZE
-                  </div>
-                  <div className="text-sm font-bold text-zinc-100 tabular-nums">
-                    {flip.maxSize.toLocaleString()}
-                  </div>
-                </div>
-                <div>
-                  <div className="text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
-                    PROFIT
-                  </div>
-                  <div className="text-sm font-bold text-zinc-100 tabular-nums">
-                    {flip.profitEx.toLocaleString()} ex
-                  </div>
-                </div>
-              </div>
-
-              <span
-                className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full border text-xs font-semibold ${LIQUIDITY_STYLES[flip.liquidity]}`}
-              >
-                <span className={`w-2 h-2 rounded-full ${DOT_STYLES[flip.liquidity]}`} />
-                {flip.liquidity}
-              </span>
-            </div>
-          </div>
-        ))}
+          );
+        })}
       </div>
     </div>
   );
