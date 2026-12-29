@@ -61,7 +61,11 @@ export function MarketFlips({
         onUnauthorized();
         return;
       }
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+            if (!res.ok) {
+        const errBody = await res.json().catch(() => ({}));
+        throw new Error(errBody.detail || `HTTP ${res.status}`);
+      }
+
       const data = await res.json();
       setFlips(data.flips || []);
       setUpdatedAt(data.updatedAt || '');
