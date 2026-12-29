@@ -1,4 +1,152 @@
+import hashlib
+import hmac
+import os
+import time
+from datetime import datetime, timezone
+from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import quote
+
+import httpx
+from fastapi import Depends, FastAPI, Header, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel
+
+app = FastAPI(title="PoE 2 Tracker API")
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+HEADERS = {
+    "User-Agent": "POE2Tracker/1.0 (https://github.com/traconis/POE2Tracker)",
+    "Accept": "application/json",
+}
+
+TOKEN_TTL_SECONDS = 60 * 60 * 24 * 30  # 30 days
+CACHE_TTL_SECONDS = 120
+
+_rates_cache: Dict[str, Any] = {"timestamp": 0, "data": None}
 _flips_cache: Dict[str, Any] = {"timestamp": 0, "data": None}
+_white_cache: Dict[str, Dict[str, Any]] = {}
+
+
+# ==================== AUTH ====================
+
+
+class LoginRequest(BaseModel):
+    pin: str
+
+
+def get_app_pin() -> str:
+    pin = os.getenv("APP_PIN", "").strip()
+    if not pin:
+        raise HTTPException(
+            status_code=503,
+            detail="APP_PIN is not configured in Render Environment Variables.",
+        )
+    return pin
+
+
+def get_signing_secret() -> bytes:
+    secret = os.getenv("SESSION_SECRET", "").strip() or get_app_pin()
+    return f"poe2tracker-auth:{secret}".encode("utf-8")
+
+
+def create_token() -> str:
+    expires = int(time.time()) + TOKEN_TTL_SECONDS
+    sig = hmac.new(
+        get_signing_secret(), str(expires).encode("utf-8"), hashlib.sha256
+    ).hexdigest()
+    return f"{expires}.{sig}"
+
+
+def verify_token(token: str) -> bool:
+    try:
+        expires_str, sig = token.split(".", 1)
+        if int(expires_str) < int(time.time()):
+            return False
+        expected = hmac.new(
+            get_signing_secret(), expires_str.encode("utf-8"), hashlib.sha256
+        ).hexdigest()
+        return hmac.compare_digest(sig, expected)
+    except Exception:
+        return False
+
+
+def require_auth(authorization: Optional[str] = Header(default=None)):
+    if not authorization or not authorization.startswith("Bearer "):
+        raise HTTPException(status_code=401, detail="Authentication required")
+    token = authorization.removeprefix("Bearer ").strip()
+    if not verify_token(token):
+        raise HTTPException(status_code=401, detail="Invalid or expired session")
+
+
+# ==================== HELPERS ====================
+
+ALIASES = {
+    "exalted": {"exalted", "exalted-orb", "exalted orb", "ex"},
+    "chaos": {"chaos", "chaos-orb", "chaos orb"},
+    "vaal": {"vaal", "vaal-orb", "vaal orb"},
+    "annulment": {"annul", "annulment", "orb-of-annulment", "orb of annulment"},
+    "divine": {"divine", "divine-orb", "divine orb", "div"},
+    "chance": {"chance", "orb-of-chance", "orb of chance"},
+    "alchemy": {"alch", "alchemy", "orb-of-alchemy", "orb of alchemy"},
+    "regal": {"regal", "regal-orb", "regal orb"},
+}
+
+TARGET_META = [
+    ("annulment", "Orb of Annulment", 150),
+    ("divine", "Divine Orb", 250),
+    ("chance", "Orb of Chance", 100),
+    ("alchemy", "Orb of Alchemy", 50),
+    ("regal", "Regal Orb", 50),
+]
+
+WHITE_BASE_CATEGORIES = {
+    "Belts": {
+        "base_names": {
+            "Heavy Belt": "Headhunter",
+            "Utility Belt": "Ingenuity / Mageblood",
+            "Fine Belt": "Shavronne's Satchel",
+            "Ornate Belt": "Ryslatha's Coil",
+            "Rawhide Belt": "Goregirdle",
+        }
+    }
+}
+
+
+def _to_float(val: Any) -> float:
+    try:
+        return float(val) if val is not None else 0.0
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def normalize_currency(raw: Optional[str]) -> Optional[str]:
+    if not raw:
+        return None
+    cleaned = str(raw).strip().lower()
+    for key, names in ALIASES.items():
+        if cleaned in names:
+            return key
+    return None
+
+
+def extract_id(obj: Any) -> Optional[str]:
+    if not isinstance(obj, dict):
+        return normalize_currency(str(obj) if obj else None)
+    for field in ("apiId", "api_id", "id", "detailsId", "text", "name"):
+        norm = normalize_currency(obj.get(field))
+        if norm:
+            return norm
+    return None
+
+
+def round_rate(val: float) -> float:
+    return round(val, 4) if val < 10 else round(val, 2)
 
 
 def _classify_liquidity(max_size: int) -> str:
@@ -9,14 +157,228 @@ def _classify_liquidity(max_size: int) -> str:
     return "Thin"
 
 
-def _to_float(val: Any) -> float:
-    try:
-        return float(val) if val is not None else 0.0
-    except (TypeError, ValueError):
-        return 0.0
+async def fetch_poe2scout_pairs(
+    client: httpx.AsyncClient, preferred_league: str
+) -> Tuple[str, Dict[Tuple[str, str], float]]:
+    leagues_res = await client.get("https://api.poe2scout.com/poe2/Leagues")
+    leagues_res.raise_for_status()
+    leagues = leagues_res.json()
+
+    league_name = preferred_league
+    if isinstance(leagues, list) and leagues:
+        names = [
+            (l.get("value") or l.get("name") or l.get("id") or str(l))
+            if isinstance(l, dict)
+            else str(l)
+            for l in leagues
+        ]
+        match = next((n for n in names if preferred_league.lower() in n.lower()), None)
+        league_name = match or names[0]
+
+    encoded = quote(league_name, safe="")
+    pairs_res = await client.get(
+        f"https://api.poe2scout.com/poe2/Leagues/{encoded}/SnapshotPairs"
+    )
+    pairs_res.raise_for_status()
+    raw_pairs = pairs_res.json()
+    if isinstance(raw_pairs, dict):
+        raw_pairs = (
+            raw_pairs.get("items") or raw_pairs.get("pairs") or raw_pairs.get("data") or []
+        )
+
+    pair_rates: Dict[Tuple[str, str], float] = {}
+    for p in raw_pairs:
+        if not isinstance(p, dict):
+            continue
+        c1 = extract_id(p.get("currencyOne") or p.get("currency_one"))
+        c2 = extract_id(p.get("currencyTwo") or p.get("currency_two"))
+        if not c1 or not c2 or c1 == c2:
+            continue
+
+        d1 = p.get("currencyOneData") or p.get("currency_one_data") or {}
+        d2 = p.get("currencyTwoData") or p.get("currency_two_data") or {}
+        if not isinstance(d1, dict) or not isinstance(d2, dict):
+            continue
+
+        p1 = _to_float(d1.get("pairPrice") or d1.get("relativePrice") or d1.get("relative_price"))
+        p2 = _to_float(d2.get("pairPrice") or d2.get("relativePrice") or d2.get("relative_price"))
+        if p1 <= 0 or p2 <= 0:
+            v1 = _to_float(d1.get("volumeTraded") or d1.get("volume_traded"))
+            v2 = _to_float(d2.get("volumeTraded") or d2.get("volume_traded"))
+            if v1 > 0 and v2 > 0:
+                p1 = v2 / v1
+                p2 = v1 / v2
+
+        if p1 > 0:
+            pair_rates[(c1, c2)] = p1
+        if p2 > 0:
+            pair_rates[(c2, c1)] = p2
+
+    return league_name, pair_rates
 
 
-@app.get("/api/flips")
+async def fetch_poeninja_values(
+    client: httpx.AsyncClient, preferred_league: str
+) -> Tuple[str, Dict[str, float]]:
+    leagues_res = await client.get("https://poe.ninja/poe2/api/economy/leagues")
+    leagues_res.raise_for_status()
+    leagues = leagues_res.json()
+
+    league_id = preferred_league
+    if isinstance(leagues, list) and leagues:
+        ids = [
+            (l.get("id") or l.get("name") or str(l)) if isinstance(l, dict) else str(l)
+            for l in leagues
+        ]
+        match = next((n for n in ids if preferred_league.lower() in n.lower()), None)
+        league_id = match or ids[0]
+
+    encoded = quote(league_id, safe="")
+    res = await client.get(
+        f"https://poe.ninja/poe2/api/economy/exchange/current/overview?league={encoded}&type=Currency"
+    )
+    res.raise_for_status()
+    data = res.json()
+
+    values: Dict[str, float] = {}
+    core = data.get("core") or {}
+    primary = normalize_currency(core.get("primary"))
+    if primary:
+        values[primary] = 1.0
+
+    id_to_name: Dict[str, str] = {}
+    for item in core.get("items") or []:
+        if isinstance(item, dict) and item.get("id"):
+            id_to_name[str(item["id"])] = item.get("name") or str(item["id"])
+
+    for line in data.get("lines") or []:
+        if not isinstance(line, dict):
+            continue
+        raw_id = line.get("id")
+        norm = normalize_currency(raw_id) or normalize_currency(id_to_name.get(str(raw_id)))
+        val = _to_float(line.get("primaryValue"))
+        if norm and val > 0:
+            values[norm] = val
+
+    return league_id, values
+
+
+def get_pair_rate(
+    src: str,
+    dst: str,
+    scout_pairs: Dict[Tuple[str, str], float],
+    ninja_vals: Dict[str, float],
+) -> Optional[float]:
+    if (src, dst) in scout_pairs:
+        return scout_pairs[(src, dst)]
+    if (dst, src) in scout_pairs and scout_pairs[(dst, src)] > 0:
+        return 1.0 / scout_pairs[(dst, src)]
+    if src in ninja_vals and dst in ninja_vals and ninja_vals[dst] > 0:
+        return ninja_vals[src] / ninja_vals[dst]
+    return None
+
+
+# ==================== ROUTES ====================
+
+
+@app.get("/")
+def health_check():
+    return {"status": "ok", "service": "POE2Tracker API"}
+
+
+@app.post("/api/auth/login")
+def login(body: LoginRequest):
+    expected_pin = get_app_pin()
+    if not hmac.compare_digest(body.pin.strip(), expected_pin):
+        raise HTTPException(status_code=401, detail="Incorrect PIN")
+    return {"token": create_token()}
+
+
+@app.get("/api/rates", dependencies=[Depends(require_auth)])
+async def get_currency_rates(
+    league: str = "Conquerors of Wraeclast", force: bool = False
+):
+    now = time.time()
+    if not force and _rates_cache["data"] and (now - _rates_cache["timestamp"] < CACHE_TTL_SECONDS):
+        return {"cached": True, **_rates_cache["data"]}
+
+    scout_pairs: Dict[Tuple[str, str], float] = {}
+    ninja_vals: Dict[str, float] = {}
+    sources_used: List[str] = []
+    resolved_league = league
+
+    async with httpx.AsyncClient(headers=HEADERS, timeout=15.0, follow_redirects=True) as client:
+        try:
+            resolved_league, scout_pairs = await fetch_poe2scout_pairs(client, league)
+            if scout_pairs:
+                sources_used.append("poe2scout")
+        except Exception:
+            pass
+
+        try:
+            ninja_league, ninja_vals = await fetch_poeninja_values(client, league)
+            if ninja_vals:
+                sources_used.append("poe.ninja")
+                if not scout_pairs:
+                    resolved_league = ninja_league
+        except Exception:
+            pass
+
+    if not scout_pairs and not ninja_vals:
+        raise HTTPException(
+            status_code=502,
+            detail="Could not reach poe2scout or poe.ninja live APIs. Try again shortly.",
+        )
+
+    def make_buy_sell(src: str, dst: str) -> Dict[str, float]:
+        rate = get_pair_rate(src, dst, scout_pairs, ninja_vals) or 0.0
+        rounded = round_rate(rate)
+        return {"buy": rounded, "sell": rounded}
+
+    cross_rates = {
+        "divineInExalted": make_buy_sell("divine", "exalted"),
+        "divineInChaos": make_buy_sell("divine", "chaos"),
+        "divineInVaal": make_buy_sell("divine", "vaal"),
+        "chaosInExalted": make_buy_sell("chaos", "exalted"),
+        "chaosInVaal": make_buy_sell("chaos", "vaal"),
+        "vaalInExalted": make_buy_sell("vaal", "exalted"),
+    }
+
+    targets = []
+    for key, display_name, gold_step in TARGET_META:
+        ex_pair = make_buy_sell(key, "exalted")
+        ch_pair = make_buy_sell(key, "chaos")
+        va_pair = make_buy_sell(key, "vaal")
+        dv_pair = {"buy": 1.0, "sell": 1.0} if key == "divine" else make_buy_sell(key, "divine")
+        if ex_pair["buy"] > 0 or ch_pair["buy"] > 0 or va_pair["buy"] > 0:
+            targets.append(
+                {
+                    "id": key,
+                    "name": display_name,
+                    "defaultGoldPerStep": gold_step,
+                    "prices": {
+                        "exalted": ex_pair,
+                        "chaos": ch_pair,
+                        "vaal": va_pair,
+                        "divine": dv_pair,
+                    },
+                }
+            )
+
+    payload = {
+        "league": resolved_league,
+        "source": " + ".join(sources_used),
+        "updatedAt": datetime.now(timezone.utc).strftime("%H:%M:%S UTC"),
+        "crossRates": cross_rates,
+        "targets": targets,
+    }
+
+    _rates_cache["timestamp"] = now
+    _rates_cache["data"] = payload
+    return {"cached": False, **payload}
+
+
+@app.get("/api/flips", dependencies=[Depends(require_auth)])
 async def get_market_flips(
     league: str = "Conquerors of Wraeclast",
     min_roi: float = 5.0,
@@ -58,13 +420,17 @@ async def get_market_flips(
                 )
             raw_pairs = pairs_res.json()
             if isinstance(raw_pairs, dict):
-                raw_pairs = raw_pairs.get("items") or raw_pairs.get("pairs") or raw_pairs.get("data") or []
+                raw_pairs = (
+                    raw_pairs.get("items") or raw_pairs.get("pairs") or raw_pairs.get("data") or []
+                )
             if not isinstance(raw_pairs, list):
                 raise HTTPException(status_code=502, detail="Unexpected poe2scout response format")
     except HTTPException:
         raise
     except Exception as e:
-        raise HTTPException(status_code=502, detail=f"poe2scout fetch failed: {type(e).__name__}: {str(e)}")
+        raise HTTPException(
+            status_code=502, detail=f"poe2scout fetch failed: {type(e).__name__}: {str(e)}"
+        )
 
     base_to_ex: Dict[str, float] = {"exalted": 1.0}
     base_icons: Dict[str, str] = {}
@@ -74,7 +440,9 @@ async def get_market_flips(
         if not isinstance(obj, dict):
             s = str(obj or "").strip()
             return s.lower(), s, ""
-        raw_id = str(obj.get("apiId") or obj.get("api_id") or obj.get("id") or obj.get("text") or "").strip()
+        raw_id = str(
+            obj.get("apiId") or obj.get("api_id") or obj.get("id") or obj.get("text") or ""
+        ).strip()
         name = str(obj.get("text") or obj.get("name") or raw_id).strip()
         icon = str(obj.get("iconUrl") or obj.get("icon_url") or obj.get("image") or "").strip()
         return raw_id.lower(), name, icon
@@ -193,4 +561,90 @@ async def get_market_flips(
     }
     _flips_cache["timestamp"] = now
     _flips_cache["data"] = payload
+    return {"cached": False, **payload}
+
+
+@app.get("/api/white-items", dependencies=[Depends(require_auth)])
+async def get_white_items(
+    league: str = "Conquerors of Wraeclast",
+    min_ex: float = 3.0,
+    limit_per_category: int = 2,
+    force: bool = False,
+):
+    cache_key = f"{league}:{min_ex}:{limit_per_category}"
+    now = time.time()
+    cached = _white_cache.get(cache_key)
+    if not force and cached and (now - cached["timestamp"] < CACHE_TTL_SECONDS):
+        return {"cached": True, **cached["data"]}
+
+    resolved_league = league
+    base_prices: Dict[str, Tuple[float, Optional[int]]] = {}
+
+    try:
+        async with httpx.AsyncClient(headers=HEADERS, timeout=15.0, follow_redirects=True) as client:
+            resolved_league, ninja_vals = await fetch_poeninja_values(client, league)
+            div_in_ex = (
+                ninja_vals["divine"] / ninja_vals["exalted"]
+                if "divine" in ninja_vals and "exalted" in ninja_vals and ninja_vals["exalted"] > 0
+                else 300.0
+            )
+
+            encoded = quote(resolved_league, safe="")
+            res = await client.get(
+                f"https://poe.ninja/poe2/api/economy/temp/overview?league={encoded}&type=BaseType"
+            )
+            if res.status_code == 200:
+                data = res.json()
+                for line in data.get("lines") or []:
+                    if not isinstance(line, dict):
+                        continue
+                    name = str(line.get("name") or "").strip()
+                    ex_val = _to_float(line.get("exaltedValue"))
+                    if ex_val <= 0:
+                        div_val = _to_float(line.get("divineValue"))
+                        ex_val = div_val * div_in_ex
+                    ilvl = line.get("levelRequired") or line.get("itemLevel")
+                    if name and ex_val > 0:
+                        prev = base_prices.get(name)
+                        if not prev or ex_val > prev[0]:
+                            base_prices[name] = (round(ex_val, 1), int(ilvl) if ilvl else None)
+    except Exception:
+        pass
+
+    categories_out = []
+    encoded_league = quote(resolved_league, safe="")
+
+    for cat_name, cfg in WHITE_BASE_CATEGORIES.items():
+        items_out = []
+        for base_name, chance_target in cfg["base_names"].items():
+            price_info = base_prices.get(base_name)
+            ex_val = price_info[0] if price_info else None
+            ilvl = price_info[1] if price_info else None
+            if ex_val is not None and ex_val < min_ex:
+                continue
+            items_out.append(
+                {
+                    "name": base_name,
+                    "category": cat_name,
+                    "exaltedValue": ex_val,
+                    "itemLevel": ilvl,
+                    "chanceTarget": chance_target,
+                    "tradeUrl": f"https://www.pathofexile.com/trade2/search/poe2/{encoded_league}?q={quote(base_name)}",
+                }
+            )
+
+        items_out.sort(key=lambda x: x["exaltedValue"] or 0, reverse=True)
+        categories_out.append(
+            {
+                "category": cat_name,
+                "items": items_out[:limit_per_category],
+            }
+        )
+
+    payload = {
+        "league": resolved_league,
+        "updatedAt": datetime.now(timezone.utc).strftime("%H:%M:%S UTC"),
+        "categories": categories_out,
+    }
+    _white_cache[cache_key] = {"timestamp": now, "data": payload}
     return {"cached": False, **payload}
