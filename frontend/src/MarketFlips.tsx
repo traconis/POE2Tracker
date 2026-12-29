@@ -45,6 +45,9 @@ export function MarketFlips({
   onUnauthorized: () => void;
 }) {
   const [flips, setFlips] = useState<MarketFlip[]>([]);
+  const [divineInEx, setDivineInEx] = useState<number>(387.65);
+  const [chaosInEx, setChaosInEx] = useState<number>(23.88);
+  const [goldPerOrbStep, setGoldPerOrbStep] = useState<number>(150);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [liquidityFilter, setLiquidityFilter] = useState<'All' | 'Deep' | 'Medium'>('All');
@@ -68,6 +71,8 @@ export function MarketFlips({
       const data = await res.json();
       setFlips(data.flips || []);
       setUpdatedAt(data.updatedAt || '');
+      if (data.divineInExalted > 0) setDivineInEx(data.divineInExalted);
+      if (data.chaosInExalted > 0) setChaosInEx(data.chaosInExalted);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to load market flips');
     } finally {
@@ -79,6 +84,12 @@ export function MarketFlips({
     fetchFlips(false);
   }, []);
 
+  const toExalted = (amount: number, currency: MarketFlip['buyCurrency']) => {
+    if (currency === 'exalted') return amount;
+    if (currency === 'divine') return amount * divineInEx;
+    return amount * chaosInEx;
+  };
+
   const visibleFlips =
     liquidityFilter === 'All'
       ? flips
@@ -87,7 +98,7 @@ export function MarketFlips({
   return (
     <div className="max-w-xl mx-auto space-y-4">
       {/* Header Controls */}
-      <div className="flex items-center justify-between gap-2">
+      <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-1.5 bg-zinc-900 p-1 rounded-xl border border-zinc-800">
           {(['All', 'Deep', 'Medium'] as const).map((lvl) => (
             <button
@@ -104,13 +115,29 @@ export function MarketFlips({
           ))}
         </div>
 
-        <button
-          onClick={() => fetchFlips(true)}
-          disabled={loading}
-          className="px-3 py-1.5 rounded-xl bg-zinc-900 border border-zinc-800 hover:border-zinc-600 text-xs font-semibold text-zinc-200 active:scale-95 transition disabled:opacity-50"
-        >
-          {loading ? 'Scanning...' : updatedAt ? `Refresh • ${updatedAt}` : 'Refresh'}
-        </button>
+        <div className="flex items-center gap-2">
+          <div className="flex items-center gap-1.5 bg-zinc-900 border border-zinc-800 rounded-xl px-2.5 py-1">
+            <span className="text-[10px] uppercase tracking-wider text-zinc-400 whitespace-nowrap">
+              Gold/orb/step
+            </span>
+            <input
+              type="number"
+              inputMode="numeric"
+              min={0}
+              value={goldPerOrbStep}
+              onChange={(e) => setGoldPerOrbStep(Math.max(0, Number(e.target.value) || 0))}
+              className="w-14 bg-zinc-950 border border-zinc-700 rounded-md px-1.5 py-0.5 text-right text-xs font-mono text-amber-300 tabular-nums focus:outline-none focus:border-amber-500"
+            />
+          </div>
+
+          <button
+            onClick={() => fetchFlips(true)}
+            disabled={loading}
+            className="px-3 py-1.5 rounded-xl bg-zinc-900 border border-zinc-800 hover:border-zinc-600 text-xs font-semibold text-zinc-200 active:scale-95 transition disabled:opacity-50"
+          >
+            {loading ? 'Scanning...' : updatedAt ? `Refresh • ${updatedAt}` : 'Refresh'}
+          </button>
+        </div>
       </div>
 
       {error && (
@@ -135,6 +162,10 @@ export function MarketFlips({
       <div className="space-y-3.5">
         {visibleFlips.map((flip) => {
           const perUnitProfit = flip.maxSize > 0 ? flip.profitEx / flip.maxSize : 0;
+          const unitCostEx = toExalted(flip.buyPrice, flip.buyCurrency);
+          const unitsPer100Ex = unitCostEx > 0 ? 100 / unitCostEx : 0;
+          // 3 steps: Buy -> Sell -> Convert back to starting currency
+          const goldPer100Ex = Math.round(unitsPer100Ex * goldPerOrbStep * 3);
 
           return (
             <div
@@ -166,7 +197,7 @@ export function MarketFlips({
                 </div>
               </div>
 
-              {/* Middle Inset Box: BUY -> SELL */}
+              {/* Middle Inset Box: BUY -> SELL -> Convert Back */}
               <div className="rounded-xl bg-[#090b0d] border border-zinc-800/70 px-4 py-3 grid grid-cols-[1fr_auto_1fr] items-center gap-2">
                 <div className="flex flex-col items-center">
                   <span className="text-[10px] font-semibold uppercase tracking-wider text-zinc-500 mb-1">
@@ -192,7 +223,7 @@ export function MarketFlips({
 
                 <div className="flex flex-col items-center">
                   <span className="text-[10px] font-semibold uppercase tracking-wider text-zinc-500 mb-1">
-                    SELL
+                    SELL (→ {CURRENCY_SHORT[flip.buyCurrency]})
                   </span>
                   <div className="flex items-center gap-1.5">
                     {flip.sellCurrencyIcon ? (
@@ -211,9 +242,9 @@ export function MarketFlips({
                 </div>
               </div>
 
-              {/* Footer Row: MAX SIZE + PROFIT (STACK) + 1 UNIT + Liquidity Pill */}
+              {/* Footer Row: MAX SIZE + PROFIT + 1 UNIT + GOLD/100EX + Liquidity Pill */}
               <div className="flex items-end justify-between gap-2 pt-0.5">
-                <div className="flex items-center gap-4 sm:gap-6">
+                <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
                   <div>
                     <div className="text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
                       MAX SIZE
@@ -236,6 +267,14 @@ export function MarketFlips({
                     </div>
                     <div className="text-sm font-bold text-emerald-400 tabular-nums">
                       {perUnitProfit.toFixed(1)} ex
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
+                      GOLD / 100EX
+                    </div>
+                    <div className="text-sm font-bold text-amber-300 tabular-nums">
+                      {goldPer100Ex.toLocaleString()}g
                     </div>
                   </div>
                 </div>
