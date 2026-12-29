@@ -1,8 +1,9 @@
 import { FormEvent, useEffect, useMemo, useState } from 'react';
 import { MarketFlips } from './MarketFlips';
+import { QuickPrices } from './QuickPrices';
 
 type BaseCurrency = 'exalted' | 'chaos' | 'vaal' | 'divine';
-type TabMode = 'scanner' | 'flips' | 'whites';
+type TabMode = 'scanner' | 'flips' | 'prices' | 'whites';
 
 interface BuySell {
   buy: number;
@@ -743,7 +744,7 @@ export default function App() {
         </div>
 
         <div className="flex items-center gap-3">
-          <div className="grid grid-cols-3 gap-1.5 bg-slate-900 p-1 rounded-xl border border-slate-800 w-full lg:w-96">
+          <div className="grid grid-cols-4 gap-1.5 bg-slate-900 p-1 rounded-xl border border-slate-800 w-full lg:w-[460px]">
             <button
               onClick={() => setActiveTab('scanner')}
               className={`py-2 lg:py-1.5 rounded-lg text-xs font-bold transition ${
@@ -763,6 +764,16 @@ export default function App() {
               }`}
             >
               Calculator
+            </button>
+            <button
+              onClick={() => setActiveTab('prices')}
+              className={`py-2 lg:py-1.5 rounded-lg text-xs font-bold transition ${
+                activeTab === 'prices'
+                  ? 'bg-amber-500 text-slate-950 shadow-sm'
+                  : 'text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              Prices
             </button>
             <button
               onClick={() => setActiveTab('whites')}
@@ -808,6 +819,15 @@ export default function App() {
       {/* ==================== TAB 0: MARKET FLIPS SCANNER ==================== */}
       {activeTab === 'scanner' && (
         <MarketFlips
+          apiUrl={API_URL}
+          token={token}
+          onUnauthorized={() => handleLogout('Session expired. Please enter your PIN.')}
+        />
+      )}
+
+      {/* ==================== TAB: QUICK PRICES ==================== */}
+      {activeTab === 'prices' && (
+        <QuickPrices
           apiUrl={API_URL}
           token={token}
           onUnauthorized={() => handleLogout('Session expired. Please enter your PIN.')}
