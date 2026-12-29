@@ -4,7 +4,8 @@ interface QuickPriceItem {
   id: string;
   name: string;
   category: string;
-  price: number;
+  priceEx: number;
+  priceDiv: number;
   volume: number;
   icon: string;
 }
@@ -15,9 +16,21 @@ interface QuickPricesProps {
   onUnauthorized: () => void;
 }
 
+function formatDiv(val: number): string {
+  if (!Number.isFinite(val) || val <= 0) return '0';
+  if (val < 1) return val.toFixed(3);
+  return val.toFixed(2);
+}
+
+function formatEx(val: number): string {
+  if (!Number.isFinite(val) || val <= 0) return '0';
+  if (val >= 10) return Math.round(val).toLocaleString();
+  if (val >= 1) return val.toFixed(1);
+  return val.toFixed(2);
+}
+
 export function QuickPrices({ apiUrl, token, onUnauthorized }: QuickPricesProps) {
   const [items, setItems] = useState<QuickPriceItem[]>([]);
-  const [primaryCurrency, setPrimaryCurrency] = useState<string>('exalted');
   const [updatedAt, setUpdatedAt] = useState<string>('');
   const [search, setSearch] = useState<string>('');
   const [category, setCategory] = useState<string>('All');
@@ -39,7 +52,6 @@ export function QuickPrices({ apiUrl, token, onUnauthorized }: QuickPricesProps)
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data = await res.json();
       setItems(Array.isArray(data.items) ? data.items : []);
-      setPrimaryCurrency(data.primaryCurrency || 'exalted');
       setUpdatedAt(data.updatedAt || '');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to load prices');
@@ -65,15 +77,6 @@ export function QuickPrices({ apiUrl, token, onUnauthorized }: QuickPricesProps)
       return matchesCat && matchesSearch;
     });
   }, [items, category, search]);
-
-  const unitLabel =
-    primaryCurrency === 'exalted'
-      ? 'Ex'
-      : primaryCurrency === 'divine'
-      ? 'Div'
-      : primaryCurrency === 'chaos'
-      ? 'Chaos'
-      : primaryCurrency;
 
   return (
     <div className="space-y-4">
@@ -140,9 +143,7 @@ export function QuickPrices({ apiUrl, token, onUnauthorized }: QuickPricesProps)
       ) : (
         <div className="rounded-2xl bg-slate-900 border border-slate-800 overflow-hidden">
           <div className="flex items-center justify-between px-4 py-2.5 border-b border-slate-800 text-[11px] text-slate-400">
-            <span>
-              Showing {filtered.length} items (ascending)
-            </span>
+            <span>Showing {filtered.length} items (most expensive first)</span>
             {updatedAt && <span>Updated {updatedAt}</span>}
           </div>
 
@@ -152,10 +153,10 @@ export function QuickPrices({ apiUrl, token, onUnauthorized }: QuickPricesProps)
                 <tr>
                   <th className="px-4 py-2.5">Item</th>
                   <th className="px-3 py-2.5 hidden sm:table-cell">Category</th>
-                  <th className="px-4 py-2.5 text-right">1× ({unitLabel})</th>
+                  <th className="px-4 py-2.5 text-right whitespace-nowrap">1× (Div / Ex)</th>
                   {qty > 1 && (
-                    <th className="px-4 py-2.5 text-right text-amber-400">
-                      {qty}× Total
+                    <th className="px-4 py-2.5 text-right text-amber-400 whitespace-nowrap">
+                      {qty}× (Div / Ex)
                     </th>
                   )}
                 </tr>
@@ -177,12 +178,16 @@ export function QuickPrices({ apiUrl, token, onUnauthorized }: QuickPricesProps)
                     <td className="px-3 py-2 text-xs text-slate-400 hidden sm:table-cell">
                       {item.category}
                     </td>
-                    <td className="px-4 py-2 text-right font-mono tabular-nums text-slate-200">
-                      {item.price < 1 ? item.price.toFixed(3) : item.price.toFixed(2)}
+                    <td className="px-4 py-2 text-right font-mono tabular-nums whitespace-nowrap">
+                      <span className="text-sky-300">{formatDiv(item.priceDiv)}</span>
+                      <span className="text-slate-500"> / </span>
+                      <span className="text-slate-100">{formatEx(item.priceEx)}</span>
                     </td>
                     {qty > 1 && (
-                      <td className="px-4 py-2 text-right font-mono font-bold tabular-nums text-amber-400">
-                        {(item.price * qty).toFixed(2)}
+                      <td className="px-4 py-2 text-right font-mono font-bold tabular-nums whitespace-nowrap">
+                        <span className="text-amber-300">{formatDiv(item.priceDiv * qty)}</span>
+                        <span className="text-slate-500"> / </span>
+                        <span className="text-amber-400">{formatEx(item.priceEx * qty)}</span>
                       </td>
                     )}
                   </tr>
