@@ -4,7 +4,6 @@ import { MarketFlips } from './MarketFlips';
 type BaseCurrency = 'exalted' | 'chaos' | 'vaal' | 'divine';
 type TabMode = 'scanner' | 'flips' | 'whites';
 
-
 interface BuySell {
   buy: number;
   sell: number;
@@ -73,9 +72,6 @@ const LABELS: Record<BaseCurrency, string> = {
 
 const EPS = 1e-9;
 
-// Whole-orb rounding helpers:
-// Paying currency -> round UP (cannot pay a fraction of an orb)
-// Receiving currency -> round DOWN (cannot receive a fraction of an orb)
 function payWholeOrbs(exact: number): number {
   if (!Number.isFinite(exact) || exact <= 0) return 0;
   return Math.ceil(exact - EPS);
@@ -165,7 +161,6 @@ const DEFAULT_TARGETS: TargetCurrency[] = [
   },
 ];
 
-// How many `to` orbs you receive when selling 1 `from` orb (0 if rate missing)
 function getConversionRate(from: BaseCurrency, to: BaseCurrency, cross: CrossRates): number {
   if (from === to) return 1;
   if (from === 'divine' && to === 'exalted') return cross.divineInExalted.sell;
@@ -195,7 +190,6 @@ function getConversionRate(from: BaseCurrency, to: BaseCurrency, cross: CrossRat
   return 0;
 }
 
-// How many `from` orbs you must pay to acquire 1 `to` orb (0 if rate missing)
 function getCostRate(from: BaseCurrency, to: BaseCurrency, cross: CrossRates): number {
   const conv = getConversionRate(from, to, cross);
   return conv > 0 ? 1 / conv : 0;
@@ -222,7 +216,6 @@ function getEffectiveTargetPrice(
   return target.prices[base];
 }
 
-// Smooth iPhone-friendly 2-decimal input
 function PriceInput({
   value,
   onChange,
@@ -271,7 +264,7 @@ function PriceInput({
         onChange(finalVal);
         setDraft(finalVal.toFixed(2));
       }}
-      className="w-full rounded-lg bg-slate-950 border border-slate-700 focus:border-amber-500 focus:outline-none px-2 py-1.5 text-right text-xs font-mono text-slate-100"
+      className="w-full rounded-lg bg-slate-950 border border-slate-700 hover:border-slate-500 focus:border-amber-500 focus:ring-1 focus:ring-amber-500/40 focus:outline-none px-2.5 py-1.5 text-right text-xs lg:text-sm font-mono tabular-nums text-slate-100 transition"
     />
   );
 }
@@ -284,7 +277,6 @@ export default function App() {
 
   const [activeTab, setActiveTab] = useState<TabMode>('scanner');
 
-  // Load saved manual prices first so iPhone reloads never wipe user edits
   const savedInitial = useMemo(() => {
     try {
       const raw = localStorage.getItem(PRICES_STORAGE_KEY);
@@ -311,13 +303,11 @@ export default function App() {
   const [loading, setLoading] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
 
-  // White Bases tab state
   const [minWhiteEx, setMinWhiteEx] = useState<number>(3);
   const [whiteCategories, setWhiteCategories] = useState<WhiteBaseCategory[]>([]);
   const [whiteLoading, setWhiteLoading] = useState<boolean>(false);
   const [whiteError, setWhiteError] = useState<string | null>(null);
 
-  // Persist manual prices whenever edited
   useEffect(() => {
     try {
       localStorage.setItem(PRICES_STORAGE_KEY, JSON.stringify({ crossRates, targets }));
@@ -502,7 +492,6 @@ export default function App() {
     }
   };
 
-  // Only auto-sync API rates if the user has no saved manual prices yet
   useEffect(() => {
     if (token && !savedInitial) {
       syncRatesFromApi(false, token);
@@ -540,18 +529,15 @@ export default function App() {
     }));
   };
 
-  // Compute all valid 2-step & 3-step routes with strict whole-orb rounding at every step
   const routes = useMemo<RouteResult[]>(() => {
     if (!activeTarget) return [];
     const results: RouteResult[] = [];
     const qty = Math.max(1, Math.floor(quantity || 1));
-
     const validBases = BASE_CURRENCIES.filter((b) => b !== activeTarget.id);
 
     for (const start of validBases) {
       const startPrice = getEffectiveTargetPrice(activeTarget, start, crossRates);
 
-      // 1) Direct Flip: Start -> Target -> Start (2 steps)
       if (startPrice.buy > 0 && startPrice.sell > 0) {
         const exactCost = qty * startPrice.buy;
         const cost = payWholeOrbs(exactCost);
@@ -590,18 +576,14 @@ export default function App() {
         if (mid === start) continue;
         const midPrice = getEffectiveTargetPrice(activeTarget, mid, crossRates);
 
-        // 2) Sell Bridge: Start -> Target -> Mid -> Start (3 steps)
         const midToStartRate = getConversionRate(mid, start, crossRates);
         if (startPrice.buy > 0 && midPrice.sell > 0 && midToStartRate > 0) {
           const exactCost = qty * startPrice.buy;
           const cost = payWholeOrbs(exactCost);
-
           const exactMidReceived = qty * midPrice.sell;
           const midReceived = receiveWholeOrbs(exactMidReceived);
-
           const exactRevenue = midReceived * midToStartRate;
           const revenue = receiveWholeOrbs(exactRevenue);
-
           const netProfit = revenue - cost;
           const roiPercent = cost > 0 ? (netProfit / cost) * 100 : 0;
           const profitInExalted = toExalted(netProfit, start, crossRates);
@@ -632,18 +614,14 @@ export default function App() {
           });
         }
 
-        // 3) Buy Bridge: Start -> Mid -> Target -> Start (3 steps)
         const startToMidCost = getCostRate(start, mid, crossRates);
         if (midPrice.buy > 0 && startPrice.sell > 0 && startToMidCost > 0) {
           const exactMidNeeded = qty * midPrice.buy;
           const midNeeded = payWholeOrbs(exactMidNeeded);
-
           const exactCost = midNeeded * startToMidCost;
           const cost = payWholeOrbs(exactCost);
-
           const exactRevenue = qty * startPrice.sell;
           const revenue = receiveWholeOrbs(exactRevenue);
-
           const netProfit = revenue - cost;
           const roiPercent = cost > 0 ? (netProfit / cost) * 100 : 0;
           const profitInExalted = toExalted(netProfit, start, crossRates);
@@ -679,16 +657,15 @@ export default function App() {
     return results.sort((a, b) => b.profitInExalted - a.profitInExalted);
   }, [activeTarget, crossRates, quantity, targetRoi, goldPerOrbStep]);
 
-  // PIN Lock Screen
   if (!token) {
     return (
       <div className="min-h-screen max-w-md mx-auto p-6 flex flex-col justify-center">
         <form
           onSubmit={handleLogin}
-          className="p-6 rounded-2xl bg-slate-900 border border-slate-800 space-y-4 shadow-xl"
+          className="p-6 lg:p-8 rounded-2xl bg-slate-900 border border-slate-800 space-y-4 shadow-2xl"
         >
           <div className="text-center space-y-1">
-            <h1 className="text-xl font-bold text-amber-400">PoE 2 Flip Finder</h1>
+            <h1 className="text-2xl font-bold text-amber-400">PoE 2 Flip Finder</h1>
             <p className="text-xs text-slate-400">Enter your PIN to unlock</p>
           </div>
 
@@ -698,7 +675,7 @@ export default function App() {
             placeholder="Enter PIN / Passcode"
             value={pinInput}
             onChange={(e) => setPinInput(e.target.value)}
-            className="w-full rounded-xl bg-slate-950 border border-slate-700 px-4 py-3 text-center text-base tracking-widest focus:outline-none focus:border-amber-500"
+            className="w-full rounded-xl bg-slate-950 border border-slate-700 px-4 py-3 text-center text-base tracking-widest focus:outline-none focus:border-amber-500 focus:ring-1 focus:ring-amber-500/40"
           />
 
           {authError && (
@@ -724,44 +701,47 @@ export default function App() {
   const bestRoute = filteredRoutes[0];
 
   return (
-    <div className="min-h-screen max-w-md mx-auto p-4 pb-12 space-y-4">
-      {/* Header */}
-      <header className="flex items-center justify-between pt-1 gap-2">
-        <div>
-          <h1 className="text-xl font-bold text-amber-400">PoE 2 Flip Finder</h1>
-          <p className="text-[11px] text-slate-400">
-            {meta.league || 'Manual Prices'} {meta.updatedAt ? `• Synced ${meta.updatedAt}` : '• Whole-Orb Rounding'}
-          </p>
-        </div>
-        <div className="flex items-center gap-1.5">
-          {activeTab === 'flips' ? (
-            <button
-              onClick={() => syncRatesFromApi(true)}
-              disabled={loading}
-              className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-50 text-xs font-medium active:scale-95 transition"
-            >
-              {loading ? 'Syncing...' : 'Sync API'}
-            </button>
-          ) : (
-            <button
-              onClick={() => fetchWhiteItems(minWhiteEx)}
-              disabled={whiteLoading}
-              className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-50 text-xs font-medium active:scale-95 transition"
-            >
-              {whiteLoading ? 'Loading...' : 'Refresh'}
-            </button>
-          )}
-          <button
-            onClick={() => handleLogout()}
-            className="px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-slate-300 hover:text-white text-xs font-medium active:scale-95 transition"
-            title="Lock app"
-          >
-            Lock
-          </button>
-        </div>
-      </header>
+    <div className="min-h-screen max-w-md lg:max-w-6xl mx-auto px-4 py-4 lg:px-8 lg:py-6 pb-12 space-y-4 lg:space-y-6">
+      <header className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3 pb-2 lg:border-b lg:border-slate-800/80">
+        <div className="flex items-center justify-between gap-2">
+          <div>
+            <h1 className="text-xl lg:text-2xl font-bold text-amber-400 tracking-tight">
+              PoE 2 Flip Finder
+            </h1>
+            <p className="text-[11px] lg:text-xs text-slate-400">
+              {meta.league || 'Manual Prices'}{' '}
+              {meta.updatedAt ? `• Synced ${meta.updatedAt}` : '• Whole-Orb Rounding'}
+            </p>
+          </div>
 
-        {/* Center/Right Controls on Desktop + Tabs on Mobile */}
+          <div className="flex lg:hidden items-center gap-1.5">
+            {activeTab === 'flips' && (
+              <button
+                onClick={() => syncRatesFromApi(true)}
+                disabled={loading}
+                className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-50 text-xs font-medium active:scale-95 transition"
+              >
+                {loading ? 'Syncing...' : 'Sync API'}
+              </button>
+            )}
+            {activeTab === 'whites' && (
+              <button
+                onClick={() => fetchWhiteItems(minWhiteEx)}
+                disabled={whiteLoading}
+                className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-50 text-xs font-medium active:scale-95 transition"
+              >
+                {whiteLoading ? 'Loading...' : 'Refresh'}
+              </button>
+            )}
+            <button
+              onClick={() => handleLogout()}
+              className="px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-slate-300 hover:text-white text-xs font-medium active:scale-95 transition"
+            >
+              Lock
+            </button>
+          </div>
+        </div>
+
         <div className="flex items-center gap-3">
           <div className="grid grid-cols-3 gap-1.5 bg-slate-900 p-1 rounded-xl border border-slate-800 w-full lg:w-96">
             <button
@@ -795,6 +775,33 @@ export default function App() {
               White Bases
             </button>
           </div>
+
+          <div className="hidden lg:flex items-center gap-2">
+            {activeTab === 'flips' && (
+              <button
+                onClick={() => syncRatesFromApi(true)}
+                disabled={loading}
+                className="px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 disabled:opacity-50 text-xs font-semibold active:scale-95 transition whitespace-nowrap"
+              >
+                {loading ? 'Syncing...' : 'Sync API'}
+              </button>
+            )}
+            {activeTab === 'whites' && (
+              <button
+                onClick={() => fetchWhiteItems(minWhiteEx)}
+                disabled={whiteLoading}
+                className="px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 disabled:opacity-50 text-xs font-semibold active:scale-95 transition whitespace-nowrap"
+              >
+                {whiteLoading ? 'Loading...' : 'Refresh'}
+              </button>
+            )}
+            <button
+              onClick={() => handleLogout()}
+              className="px-3.5 py-2 rounded-xl bg-slate-900 border border-slate-700 text-slate-300 hover:text-white hover:border-slate-500 text-xs font-semibold active:scale-95 transition"
+            >
+              Lock
+            </button>
+          </div>
         </div>
       </header>
 
@@ -807,7 +814,7 @@ export default function App() {
         />
       )}
 
-      {/* ==================== TAB 1: CURRENCY FLIPS ==================== */}
+      {/* ==================== TAB 1: CURRENCY CALCULATOR ==================== */}
       {activeTab === 'flips' && activeTarget && (
         <>
           {error && (
@@ -816,278 +823,294 @@ export default function App() {
             </div>
           )}
 
-          {/* Target Currency Selector */}
-          <div className="flex gap-2 overflow-x-auto pb-1">
-            {targets.map((t) => (
-              <button
-                key={t.id}
-                onClick={() => setSelectedId(t.id)}
-                className={`px-3.5 py-2 rounded-xl text-xs font-semibold whitespace-nowrap border transition ${
-                  activeTarget.id === t.id
-                    ? 'bg-amber-500 text-slate-950 border-amber-400'
-                    : 'bg-slate-900 text-slate-300 border-slate-800'
-                }`}
-              >
-                {t.name}
-              </button>
-            ))}
-          </div>
-
-          {/* Quantity, Target ROI, Gold Fee */}
-          <div className="grid grid-cols-3 gap-2 bg-slate-900 p-3 rounded-2xl border border-slate-800">
-            <div>
-              <label className="block text-[11px] text-slate-400 mb-1">Qty Orbs</label>
-              <input
-                type="number"
-                inputMode="numeric"
-                min={1}
-                value={quantity}
-                onChange={(e) => setQuantity(Math.max(1, Math.floor(Number(e.target.value) || 1)))}
-                className="w-full rounded-lg bg-slate-950 border border-slate-700 px-2.5 py-1.5 text-sm font-mono"
-              />
-            </div>
-            <div>
-              <label className="block text-[11px] text-slate-400 mb-1">Target ROI %</label>
-              <input
-                type="number"
-                inputMode="decimal"
-                step="any"
-                value={targetRoi}
-                onChange={(e) => setTargetRoi(Number(e.target.value) || 0)}
-                className="w-full rounded-lg bg-slate-950 border border-slate-700 px-2.5 py-1.5 text-sm font-mono"
-              />
-            </div>
-            <div>
-              <label className="block text-[11px] text-slate-400 mb-1">Gold / Orb / Step</label>
-              <input
-                type="number"
-                inputMode="numeric"
-                min={0}
-                value={goldPerOrbStep}
-                onChange={(e) => setGoldPerOrbStep(Math.max(0, Number(e.target.value) || 0))}
-                className="w-full rounded-lg bg-slate-950 border border-slate-700 px-2.5 py-1.5 text-sm font-mono"
-              />
-            </div>
-          </div>
-
-          {/* ALWAYS-VISIBLE MANUAL PRICE ENTRY */}
-          <div className="p-3.5 rounded-2xl bg-slate-900 border border-slate-700 space-y-4">
-            {/* Target Prices (if target is not Divine, which is already in Core Rates below) */}
-            {activeTarget.id !== 'divine' && (
-              <div className="space-y-2">
-                <div className="grid grid-cols-[1fr_88px_88px] gap-2 items-center">
-                  <span className="text-xs font-bold text-amber-400">
-                    {activeTarget.name} (1 orb)
-                  </span>
-                  <span className="text-[10px] uppercase tracking-wider text-slate-400 text-right pr-1">
-                    Buy (Pay)
-                  </span>
-                  <span className="text-[10px] uppercase tracking-wider text-slate-400 text-right pr-1">
-                    Sell (Get)
-                  </span>
-                </div>
-
-                {BASE_CURRENCIES.map((base) => (
-                  <div key={base} className="grid grid-cols-[1fr_88px_88px] gap-2 items-center">
-                    <span className="text-xs font-medium text-slate-200">In {LABELS[base]}</span>
-                    <PriceInput
-                      value={activeTarget.prices[base].buy}
-                      onChange={(val) => updateTargetPrice(base, 'buy', val)}
-                    />
-                    <PriceInput
-                      value={activeTarget.prices[base].sell}
-                      onChange={(val) => updateTargetPrice(base, 'sell', val)}
-                    />
-                  </div>
-                ))}
-              </div>
-            )}
-
-            {/* Core Currency Rates: Divine, Chaos, Vaal, Exalted */}
-            <div
-              className={`space-y-2 ${
-                activeTarget.id !== 'divine' ? 'pt-3 border-t border-slate-800' : ''
-              }`}
-            >
-              <div className="grid grid-cols-[1fr_88px_88px] gap-2 items-center">
-                <span className="text-xs font-bold text-sky-300">
-                  Divine / Chaos / Vaal / Exalted
-                </span>
-                <span className="text-[10px] uppercase tracking-wider text-slate-400 text-right pr-1">
-                  Buy (Pay)
-                </span>
-                <span className="text-[10px] uppercase tracking-wider text-slate-400 text-right pr-1">
-                  Sell (Get)
-                </span>
-              </div>
-
-              {(
-                [
-                  ['divineInExalted', '1 Divine → Exalted'],
-                  ['divineInChaos', '1 Divine → Chaos'],
-                  ['divineInVaal', '1 Divine → Vaal'],
-                  ['chaosInExalted', '1 Chaos → Exalted'],
-                  ['chaosInVaal', '1 Chaos → Vaal'],
-                  ['vaalInExalted', '1 Vaal → Exalted'],
-                ] as const
-              ).map(([key, label]) => (
-                <div key={key} className="grid grid-cols-[1fr_88px_88px] gap-2 items-center">
-                  <span className="text-xs text-slate-300">{label}</span>
-                  <PriceInput
-                    value={crossRates[key].buy}
-                    onChange={(val) => updateCrossRate(key, 'buy', val)}
-                  />
-                  <PriceInput
-                    value={crossRates[key].sell}
-                    onChange={(val) => updateCrossRate(key, 'sell', val)}
-                  />
-                </div>
-              ))}
-            </div>
-          </div>
-
-          {/* Start Currency Filter */}
-          <div className="grid grid-cols-5 gap-1 bg-slate-900 p-1 rounded-xl border border-slate-800">
-            {(['all', 'exalted', 'chaos', 'vaal', 'divine'] as const).map((f) => (
-              <button
-                key={f}
-                onClick={() => setStartFilter(f)}
-                className={`py-1.5 rounded-lg text-[11px] font-semibold transition ${
-                  startFilter === f ? 'bg-amber-500 text-slate-950' : 'text-slate-400'
-                }`}
-              >
-                {f === 'all' ? 'All' : LABELS[f]}
-              </button>
-            ))}
-          </div>
-
-          {/* Best Route Spotlight */}
-          {bestRoute ? (
-            <div className="p-4 rounded-2xl bg-emerald-950/40 border border-emerald-500/60 space-y-2.5">
-              <div className="flex items-center justify-between">
-                <span className="text-[11px] font-bold uppercase tracking-wider text-emerald-400">
-                  ★ Best Profit Route (Whole Orbs)
-                </span>
-                <span className="text-xs px-2 py-0.5 rounded-full bg-emerald-900/80 text-emerald-200">
-                  {bestRoute.stepsCount} steps • {bestRoute.totalGold.toLocaleString()}g
-                </span>
-              </div>
-
-              <div className="text-sm font-bold text-white">{bestRoute.label}</div>
-
-              <div className="flex items-baseline justify-between">
-                <span
-                  className={`text-lg font-extrabold ${
-                    bestRoute.netProfit > 0
-                      ? 'text-emerald-400'
-                      : bestRoute.netProfit === 0
-                      ? 'text-slate-300'
-                      : 'text-red-400'
-                  }`}
-                >
-                  {bestRoute.netProfit > 0 ? '+' : ''}
-                  {bestRoute.netProfit} {LABELS[bestRoute.startCurrency]}
-                </span>
-                <span className="text-xs font-semibold text-emerald-300">
-                  ROI {bestRoute.roiPercent.toFixed(1)}% ({bestRoute.profitPer1kGoldEx.toFixed(1)} Ex / 1k g)
-                </span>
-              </div>
-
-              <div className="text-xs text-slate-300 space-y-1 pt-2 border-t border-emerald-900/60">
-                {bestRoute.stepsDetail.map((s, idx) => (
-                  <div key={idx}>{s}</div>
-                ))}
-              </div>
-
-              <div className="grid grid-cols-2 gap-2 pt-2 border-t border-emerald-900/60 text-[11px]">
-                <div className="bg-slate-950/60 p-2 rounded-lg">
-                  <span className="text-slate-400 block">Break-Even Sell</span>
-                  <span className="font-semibold text-slate-100">
-                    {bestRoute.breakEvenSellPrice.toFixed(2)} {LABELS[bestRoute.sellPriceUnit]}/orb
-                  </span>
-                </div>
-                <div className="bg-slate-950/60 p-2 rounded-lg">
-                  <span className="text-slate-400 block">Target (+{targetRoi}%) Sell</span>
-                  <span className="font-semibold text-amber-300">
-                    {bestRoute.targetSellPrice.toFixed(2)} {LABELS[bestRoute.sellPriceUnit]}/orb
-                  </span>
-                </div>
-              </div>
-            </div>
-          ) : (
-            <div className="p-4 rounded-xl bg-slate-900 border border-slate-800 text-xs text-slate-400 text-center">
-              Enter Buy and Sell prices above (&gt; 0.00) to calculate routes.
-            </div>
-          )}
-
-          {/* Ranked List of All Combinations */}
-          {filteredRoutes.length > 0 && (
-            <div className="space-y-2">
-              <h2 className="text-xs font-semibold text-slate-400 uppercase tracking-wider">
-                All Combinations ({filteredRoutes.length})
-              </h2>
-              {filteredRoutes.map((route, idx) => {
-                const isOpen = expandedRouteId === route.id;
-                return (
-                  <div
-                    key={route.id}
-                    onClick={() => setExpandedRouteId(isOpen ? null : route.id)}
-                    className={`p-3 rounded-xl border cursor-pointer transition ${
-                      idx === 0
-                        ? 'bg-slate-900 border-emerald-600/60'
-                        : 'bg-slate-900/70 border-slate-800'
+          <div className="space-y-4 lg:space-y-0 lg:grid lg:grid-cols-12 lg:gap-6 lg:items-start">
+            <div className="space-y-4 lg:col-span-5 lg:sticky lg:top-6">
+              <div className="flex flex-nowrap lg:flex-wrap gap-2 overflow-x-auto lg:overflow-visible pb-1 lg:pb-0">
+                {targets.map((t) => (
+                  <button
+                    key={t.id}
+                    onClick={() => setSelectedId(t.id)}
+                    className={`px-3.5 py-2 rounded-xl text-xs font-semibold whitespace-nowrap border transition cursor-pointer ${
+                      activeTarget.id === t.id
+                        ? 'bg-amber-500 text-slate-950 border-amber-400 shadow-sm'
+                        : 'bg-slate-900 text-slate-300 border-slate-800 hover:border-slate-600 hover:text-white'
                     }`}
                   >
-                    <div className="flex items-center justify-between gap-2">
-                      <div className="text-xs font-semibold text-slate-200">{route.label}</div>
-                      <div
-                        className={`text-xs font-bold whitespace-nowrap ${
-                          route.netProfit > 0
-                            ? 'text-emerald-400'
-                            : route.netProfit === 0
-                            ? 'text-slate-400'
-                            : 'text-red-400'
-                        }`}
-                      >
-                        {route.netProfit > 0 ? '+' : ''}
-                        {route.netProfit} {LABELS[route.startCurrency]}
-                      </div>
-                    </div>
-                    <div className="flex justify-between text-[11px] text-slate-400 mt-1">
-                      <span>
-                        {route.type} • {route.totalGold.toLocaleString()}g
+                    {t.name}
+                  </button>
+                ))}
+              </div>
+
+              <div className="grid grid-cols-3 gap-2.5 bg-slate-900 p-3.5 rounded-2xl border border-slate-800">
+                <div>
+                  <label className="block text-[11px] text-slate-400 mb-1">Qty Orbs</label>
+                  <input
+                    type="number"
+                    inputMode="numeric"
+                    min={1}
+                    value={quantity}
+                    onChange={(e) => setQuantity(Math.max(1, Math.floor(Number(e.target.value) || 1)))}
+                    className="w-full rounded-lg bg-slate-950 border border-slate-700 hover:border-slate-500 focus:border-amber-500 focus:outline-none px-2.5 py-1.5 text-sm font-mono tabular-nums"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] text-slate-400 mb-1">Target ROI %</label>
+                  <input
+                    type="number"
+                    inputMode="decimal"
+                    step="any"
+                    value={targetRoi}
+                    onChange={(e) => setTargetRoi(Number(e.target.value) || 0)}
+                    className="w-full rounded-lg bg-slate-950 border border-slate-700 hover:border-slate-500 focus:border-amber-500 focus:outline-none px-2.5 py-1.5 text-sm font-mono tabular-nums"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] text-slate-400 mb-1">Gold / Orb / Step</label>
+                  <input
+                    type="number"
+                    inputMode="numeric"
+                    min={0}
+                    value={goldPerOrbStep}
+                    onChange={(e) => setGoldPerOrbStep(Math.max(0, Number(e.target.value) || 0))}
+                    className="w-full rounded-lg bg-slate-950 border border-slate-700 hover:border-slate-500 focus:border-amber-500 focus:outline-none px-2.5 py-1.5 text-sm font-mono tabular-nums"
+                  />
+                </div>
+              </div>
+
+              <div className="p-4 rounded-2xl bg-slate-900 border border-slate-700/80 space-y-4 shadow-lg">
+                {activeTarget.id !== 'divine' && (
+                  <div className="space-y-2">
+                    <div className="grid grid-cols-[1fr_92px_92px] lg:grid-cols-[1fr_104px_104px] gap-2 items-center">
+                      <span className="text-xs lg:text-sm font-bold text-amber-400">
+                        {activeTarget.name} (1 orb)
                       </span>
-                      <span>
-                        ROI {route.roiPercent.toFixed(1)}% • ≈{route.profitInExalted.toFixed(1)} Ex
+                      <span className="text-[10px] uppercase tracking-wider text-slate-400 text-right pr-1">
+                        Buy (Pay)
+                      </span>
+                      <span className="text-[10px] uppercase tracking-wider text-slate-400 text-right pr-1">
+                        Sell (Get)
                       </span>
                     </div>
 
-                    {isOpen && (
-                      <div className="mt-2.5 pt-2.5 border-t border-slate-800 text-[11px] text-slate-300 space-y-1">
-                        {route.stepsDetail.map((s, i) => (
-                          <div key={i}>{s}</div>
-                        ))}
-                        <div className="pt-1 text-amber-300">
-                          Break-even: {route.breakEvenSellPrice.toFixed(2)} {LABELS[route.sellPriceUnit]} | Target (+
-                          {targetRoi}%): {route.targetSellPrice.toFixed(2)} {LABELS[route.sellPriceUnit]}
-                        </div>
+                    {BASE_CURRENCIES.map((base) => (
+                      <div
+                        key={base}
+                        className="grid grid-cols-[1fr_92px_92px] lg:grid-cols-[1fr_104px_104px] gap-2 items-center"
+                      >
+                        <span className="text-xs lg:text-sm font-medium text-slate-200">
+                          In {LABELS[base]}
+                        </span>
+                        <PriceInput
+                          value={activeTarget.prices[base].buy}
+                          onChange={(val) => updateTargetPrice(base, 'buy', val)}
+                        />
+                        <PriceInput
+                          value={activeTarget.prices[base].sell}
+                          onChange={(val) => updateTargetPrice(base, 'sell', val)}
+                        />
                       </div>
-                    )}
+                    ))}
                   </div>
-                );
-              })}
+                )}
+
+                <div
+                  className={`space-y-2 ${
+                    activeTarget.id !== 'divine' ? 'pt-3.5 border-t border-slate-800' : ''
+                  }`}
+                >
+                  <div className="grid grid-cols-[1fr_92px_92px] lg:grid-cols-[1fr_104px_104px] gap-2 items-center">
+                    <span className="text-xs lg:text-sm font-bold text-sky-300">
+                      Divine / Chaos / Vaal / Exalted
+                    </span>
+                    <span className="text-[10px] uppercase tracking-wider text-slate-400 text-right pr-1">
+                      Buy (Pay)
+                    </span>
+                    <span className="text-[10px] uppercase tracking-wider text-slate-400 text-right pr-1">
+                      Sell (Get)
+                    </span>
+                  </div>
+
+                  {(
+                    [
+                      ['divineInExalted', '1 Divine → Exalted'],
+                      ['divineInChaos', '1 Divine → Chaos'],
+                      ['divineInVaal', '1 Divine → Vaal'],
+                      ['chaosInExalted', '1 Chaos → Exalted'],
+                      ['chaosInVaal', '1 Chaos → Vaal'],
+                      ['vaalInExalted', '1 Vaal → Exalted'],
+                    ] as const
+                  ).map(([key, label]) => (
+                    <div
+                      key={key}
+                      className="grid grid-cols-[1fr_92px_92px] lg:grid-cols-[1fr_104px_104px] gap-2 items-center"
+                    >
+                      <span className="text-xs lg:text-sm text-slate-300">{label}</span>
+                      <PriceInput
+                        value={crossRates[key].buy}
+                        onChange={(val) => updateCrossRate(key, 'buy', val)}
+                      />
+                      <PriceInput
+                        value={crossRates[key].sell}
+                        onChange={(val) => updateCrossRate(key, 'sell', val)}
+                      />
+                    </div>
+                  ))}
+                </div>
+              </div>
             </div>
-          )}
+
+            <div className="space-y-4 lg:col-span-7">
+              <div className="grid grid-cols-5 gap-1.5 bg-slate-900 p-1 rounded-xl border border-slate-800">
+                {(['all', 'exalted', 'chaos', 'vaal', 'divine'] as const).map((f) => (
+                  <button
+                    key={f}
+                    onClick={() => setStartFilter(f)}
+                    className={`py-1.5 lg:py-2 rounded-lg text-[11px] lg:text-xs font-semibold transition cursor-pointer ${
+                      startFilter === f
+                        ? 'bg-amber-500 text-slate-950 shadow-sm'
+                        : 'text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    {f === 'all' ? 'All' : LABELS[f]}
+                  </button>
+                ))}
+              </div>
+
+              {bestRoute ? (
+                <div className="p-4 lg:p-5 rounded-2xl bg-emerald-950/40 border border-emerald-500/60 space-y-3 shadow-lg">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[11px] lg:text-xs font-bold uppercase tracking-wider text-emerald-400">
+                      ★ Best Profit Route (Whole Orbs)
+                    </span>
+                    <span className="text-xs px-2.5 py-0.5 rounded-full bg-emerald-900/80 text-emerald-200 tabular-nums">
+                      {bestRoute.stepsCount} steps • {bestRoute.totalGold.toLocaleString()}g
+                    </span>
+                  </div>
+
+                  <div className="text-sm lg:text-base font-bold text-white">{bestRoute.label}</div>
+
+                  <div className="flex flex-wrap items-baseline justify-between gap-2">
+                    <span
+                      className={`text-xl lg:text-2xl font-extrabold tabular-nums ${
+                        bestRoute.netProfit > 0
+                          ? 'text-emerald-400'
+                          : bestRoute.netProfit === 0
+                          ? 'text-slate-300'
+                          : 'text-red-400'
+                      }`}
+                    >
+                      {bestRoute.netProfit > 0 ? '+' : ''}
+                      {bestRoute.netProfit} {LABELS[bestRoute.startCurrency]}
+                    </span>
+                    <span className="text-xs lg:text-sm font-semibold text-emerald-300 tabular-nums">
+                      ROI {bestRoute.roiPercent.toFixed(1)}% ({bestRoute.profitPer1kGoldEx.toFixed(1)} Ex / 1k g)
+                    </span>
+                  </div>
+
+                  <div className="text-xs lg:text-sm text-slate-200 space-y-1.5 pt-2.5 border-t border-emerald-900/60 font-mono tabular-nums">
+                    {bestRoute.stepsDetail.map((s, idx) => (
+                      <div key={idx}>{s}</div>
+                    ))}
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-2.5 pt-2.5 border-t border-emerald-900/60 text-xs">
+                    <div className="bg-slate-950/60 p-2.5 rounded-xl border border-slate-800/60">
+                      <span className="text-slate-400 block text-[11px]">Break-Even Sell</span>
+                      <span className="font-semibold text-slate-100 tabular-nums">
+                        {bestRoute.breakEvenSellPrice.toFixed(2)} {LABELS[bestRoute.sellPriceUnit]}/orb
+                      </span>
+                    </div>
+                    <div className="bg-slate-950/60 p-2.5 rounded-xl border border-slate-800/60">
+                      <span className="text-slate-400 block text-[11px]">Target (+{targetRoi}%) Sell</span>
+                      <span className="font-semibold text-amber-300 tabular-nums">
+                        {bestRoute.targetSellPrice.toFixed(2)} {LABELS[bestRoute.sellPriceUnit]}/orb
+                      </span>
+                    </div>
+                  </div>
+                </div>
+              ) : (
+                <div className="p-6 rounded-2xl bg-slate-900 border border-slate-800 text-xs lg:text-sm text-slate-400 text-center">
+                  Enter Buy and Sell prices (&gt; 0.00) to calculate routes.
+                </div>
+              )}
+
+              {filteredRoutes.length > 0 && (
+                <div className="space-y-2.5">
+                  <div className="flex items-center justify-between">
+                    <h2 className="text-xs font-semibold text-slate-400 uppercase tracking-wider">
+                      All Combinations ({filteredRoutes.length})
+                    </h2>
+                    <span className="text-[11px] text-slate-500">Click any route for step-by-step math</span>
+                  </div>
+
+                  <div className="space-y-2">
+                    {filteredRoutes.map((route, idx) => {
+                      const isOpen = expandedRouteId === route.id;
+                      return (
+                        <div
+                          key={route.id}
+                          onClick={() => setExpandedRouteId(isOpen ? null : route.id)}
+                          className={`p-3.5 rounded-xl border cursor-pointer transition ${
+                            idx === 0
+                              ? 'bg-slate-900 border-emerald-600/60 hover:border-emerald-500'
+                              : 'bg-slate-900/70 border-slate-800 hover:border-slate-600 hover:bg-slate-900'
+                          }`}
+                        >
+                          <div className="flex items-center justify-between gap-3">
+                            <div className="text-xs lg:text-sm font-semibold text-slate-200">
+                              {route.label}
+                            </div>
+                            <div
+                              className={`text-xs lg:text-sm font-bold whitespace-nowrap tabular-nums ${
+                                route.netProfit > 0
+                                  ? 'text-emerald-400'
+                                  : route.netProfit === 0
+                                  ? 'text-slate-400'
+                                  : 'text-red-400'
+                              }`}
+                            >
+                              {route.netProfit > 0 ? '+' : ''}
+                              {route.netProfit} {LABELS[route.startCurrency]}
+                            </div>
+                          </div>
+                          <div className="flex justify-between text-[11px] lg:text-xs text-slate-400 mt-1 tabular-nums">
+                            <span>
+                              {route.type} • {route.totalGold.toLocaleString()}g
+                            </span>
+                            <span>
+                              ROI {route.roiPercent.toFixed(1)}% • ≈{route.profitInExalted.toFixed(1)} Ex
+                            </span>
+                          </div>
+
+                          {isOpen && (
+                            <div className="mt-3 pt-3 border-t border-slate-800 text-[11px] lg:text-xs text-slate-300 space-y-1.5 font-mono tabular-nums">
+                              {route.stepsDetail.map((s, i) => (
+                                <div key={i}>{s}</div>
+                              ))}
+                              <div className="pt-1.5 text-amber-300 font-sans">
+                                Break-even: {route.breakEvenSellPrice.toFixed(2)} {LABELS[route.sellPriceUnit]} | Target (+
+                                {targetRoi}%): {route.targetSellPrice.toFixed(2)} {LABELS[route.sellPriceUnit]}
+                              </div>
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+            </div>
+          </div>
         </>
       )}
 
       {/* ==================== TAB 2: WHITE BASES ==================== */}
       {activeTab === 'whites' && (
-        <div className="space-y-4">
-          <div className="flex items-center justify-between bg-slate-900 p-3 rounded-2xl border border-slate-800">
+        <div className="space-y-5">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-slate-900 p-4 rounded-2xl border border-slate-800">
             <div>
-              <div className="text-xs font-semibold text-slate-200">Minimum Value Filter</div>
-              <div className="text-[11px] text-slate-400">Show top 2 white bases per category</div>
+              <div className="text-sm font-semibold text-slate-200">Minimum Value Filter</div>
+              <div className="text-xs text-slate-400">Show top 2 white bases per category</div>
             </div>
             <div className="flex items-center gap-2">
               <input
@@ -1096,11 +1119,11 @@ export default function App() {
                 min={1}
                 value={minWhiteEx}
                 onChange={(e) => setMinWhiteEx(Math.max(1, Number(e.target.value) || 1))}
-                className="w-16 rounded-lg bg-slate-950 border border-slate-700 px-2 py-1.5 text-sm text-right font-mono"
+                className="w-20 rounded-lg bg-slate-950 border border-slate-700 px-2.5 py-1.5 text-sm text-right font-mono tabular-nums"
               />
               <button
                 onClick={() => fetchWhiteItems(minWhiteEx)}
-                className="px-3 py-1.5 rounded-lg bg-amber-500 text-slate-950 font-bold text-xs active:scale-95 transition"
+                className="px-4 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-xs active:scale-95 transition"
               >
                 Apply
               </button>
@@ -1108,19 +1131,19 @@ export default function App() {
           </div>
 
           {whiteLoading && (
-            <div className="p-6 text-center rounded-xl bg-slate-900 text-sm text-slate-300">
+            <div className="p-8 text-center rounded-2xl bg-slate-900 text-sm text-slate-300">
               Loading white base values...
             </div>
           )}
 
           {whiteError && (
-            <div className="p-4 rounded-xl bg-red-950/60 border border-red-800 text-xs text-red-200">
+            <div className="p-4 rounded-2xl bg-red-950/60 border border-red-800 text-xs lg:text-sm text-red-200">
               Error loading white bases: {whiteError}
             </div>
           )}
 
           {!whiteLoading && !whiteError && whiteCategories.length === 0 && (
-            <div className="p-6 text-center rounded-xl bg-slate-900 border border-slate-800 text-xs text-slate-400">
+            <div className="p-8 text-center rounded-2xl bg-slate-900 border border-slate-800 text-xs lg:text-sm text-slate-400">
               No white bases found above {minWhiteEx} Exalted.
             </div>
           )}
@@ -1128,45 +1151,47 @@ export default function App() {
           {!whiteLoading &&
             !whiteError &&
             whiteCategories.map((cat) => (
-              <div key={cat.category} className="space-y-2">
-                <h2 className="text-xs font-semibold text-amber-400 uppercase tracking-wider">
+              <div key={cat.category} className="space-y-3">
+                <h2 className="text-xs lg:text-sm font-semibold text-amber-400 uppercase tracking-wider">
                   {cat.category} (Top {cat.items.length})
                 </h2>
-                {cat.items.map((item, idx) => (
-                  <div
-                    key={`${item.name}-${idx}`}
-                    className="p-3.5 rounded-xl bg-slate-900 border border-slate-800 space-y-2"
-                  >
-                    <div className="flex items-start justify-between gap-2">
-                      <div>
-                        <div className="text-sm font-bold text-white">{item.name}</div>
-                        {item.chanceTarget && (
-                          <div className="text-[11px] text-amber-300">
-                            Chance target: {item.chanceTarget}
-                          </div>
+                <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3.5">
+                  {cat.items.map((item, idx) => (
+                    <div
+                      key={`${item.name}-${idx}`}
+                      className="p-4 rounded-2xl bg-slate-900 border border-slate-800 hover:border-slate-700 space-y-3 transition"
+                    >
+                      <div className="flex items-start justify-between gap-2">
+                        <div>
+                          <div className="text-sm lg:text-base font-bold text-white">{item.name}</div>
+                          {item.chanceTarget && (
+                            <div className="text-xs text-amber-300 mt-0.5">
+                              Chance target: {item.chanceTarget}
+                            </div>
+                          )}
+                        </div>
+                        {typeof item.exaltedValue === 'number' && (
+                          <span className="px-2.5 py-1 rounded-lg bg-emerald-950/80 border border-emerald-700/60 text-xs font-bold text-emerald-300 whitespace-nowrap tabular-nums">
+                            ~{item.exaltedValue.toFixed(1)} Ex
+                          </span>
                         )}
                       </div>
-                      {typeof item.exaltedValue === 'number' && (
-                        <span className="px-2 py-1 rounded-lg bg-emerald-950/80 border border-emerald-700/60 text-xs font-bold text-emerald-300 whitespace-nowrap">
-                          ~{item.exaltedValue.toFixed(1)} Ex
-                        </span>
-                      )}
+                      <div className="flex items-center justify-between text-xs text-slate-400 pt-2 border-t border-slate-800/80">
+                        <span>{item.itemLevel ? `iLvl ${item.itemLevel}+` : 'Normal (White) Base'}</span>
+                        {item.tradeUrl && (
+                          <a
+                            href={item.tradeUrl}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="text-sky-400 hover:text-sky-300 font-semibold"
+                          >
+                            Check on Trade2 ↗
+                          </a>
+                        )}
+                      </div>
                     </div>
-                    <div className="flex items-center justify-between text-[11px] text-slate-400">
-                      <span>{item.itemLevel ? `iLvl ${item.itemLevel}+` : 'Normal (White) Base'}</span>
-                      {item.tradeUrl && (
-                        <a
-                          href={item.tradeUrl}
-                          target="_blank"
-                          rel="noreferrer"
-                          className="text-sky-400 hover:text-sky-300 font-semibold"
-                        >
-                          Check on Trade2 ↗
-                        </a>
-                      )}
-                    </div>
-                  </div>
-                ))}
+                  ))}
+                </div>
               </div>
             ))}
         </div>
