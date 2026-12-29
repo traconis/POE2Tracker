@@ -1,3 +1,4 @@
+import asyncio
 import hashlib
 import hmac
 import math
@@ -32,6 +33,20 @@ CACHE_TTL_SECONDS = 120
 _rates_cache: Dict[str, Any] = {"timestamp": 0, "data": None}
 _flips_cache: Dict[str, Any] = {"key": None, "timestamp": 0, "data": None}
 _white_cache: Dict[str, Dict[str, Any]] = {}
+_quick_prices_cache: Dict[str, Any] = {"key": None, "timestamp": 0, "data": None}
+
+QUICK_PRICE_CATEGORIES = [
+    ("Currency", "Currency"),
+    ("SoulCores", "Soul Cores"),
+    ("Ritual", "Ritual / Omens"),
+    ("UncutGems", "Uncut Gems"),
+    ("Essences", "Essences"),
+    ("Expedition", "Expedition"),
+    ("Delirium", "Delirium"),
+    ("Breach", "Breach"),
+    ("Runes", "Runes"),
+    ("Fragments", "Fragments"),
+]
 
 
 # ==================== AUTH ====================
@@ -706,4 +721,117 @@ async def get_white_items(
         "categories": categories_out,
     }
     _white_cache[cache_key] = {"timestamp": now, "data": payload}
+    return {"cached": False, **payload}
+
+
+@app.get("/api/quick-prices", dependencies=[Depends(require_auth)])
+async def get_quick_prices(
+    league: str = "Conquerors of Wraeclast",
+    force: bool = False,
+):
+    now = time.time()
+    if (
+        not force
+        and _quick_prices_cache.get("key") == league
+        and _quick_prices_cache.get("data")
+        and (now - _quick_prices_cache["timestamp"] < CACHE_TTL_SECONDS)
+    ):
+        return {"cached": True, **_quick_prices_cache["data"]}
+
+    resolved_league = league
+    primary_currency = "exalted"
+    items: List[Dict[str, Any]] = []
+
+    async with httpx.AsyncClient(headers=HEADERS, timeout=15.0, follow_redirects=True) as client:
+        try:
+            leagues_res = await client.get("https://poe.ninja/poe2/api/economy/leagues")
+            if leagues_res.status_code == 200:
+                leagues = leagues_res.json()
+                if isinstance(leagues, list) and leagues:
+                    ids = [
+                        (l.get("id") or l.get("name") or str(l)) if isinstance(l, dict) else str(l)
+                        for l in leagues
+                    ]
+                    match = next((n for n in ids if league.lower() in n.lower()), None)
+                    resolved_league = match or ids[0]
+        except Exception:
+            pass
+
+        encoded = quote(resolved_league, safe="")
+
+        async def fetch_category(api_type: str, label: str):
+            url = (
+                f"https://poe.ninja/poe2/api/economy/exchange/current/overview"
+                f"?league={encoded}&type={api_type}"
+            )
+            try:
+                res = await client.get(url)
+                if res.status_code != 200:
+                    return label, None, []
+                data = res.json()
+                prim = (data.get("core") or {}).get("primary")
+
+                meta_by_id: Dict[str, Dict[str, Any]] = {}
+                for obj in (data.get("items") or []) + ((data.get("core") or {}).get("items") or []):
+                    if isinstance(obj, dict) and obj.get("id"):
+                        meta_by_id[str(obj["id"])] = obj
+
+                cat_items = []
+                for line in data.get("lines") or []:
+                    if not isinstance(line, dict):
+                        continue
+                    item_id = str(line.get("id") or "").strip()
+                    if not item_id:
+                        continue
+                    meta = meta_by_id.get(item_id, {})
+                    name = str(meta.get("name") or item_id).strip()
+
+                    # Skip Mirror of Kalandra
+                    if "mirror of kalandra" in name.lower():
+                        continue
+
+                    price = _to_float(line.get("primaryValue"))
+                    if price <= 0:
+                        continue
+
+                    icon = str(meta.get("image") or "")
+                    if icon.startswith("/"):
+                        icon = f"https://web.poecdn.com{icon}"
+
+                    cat_items.append(
+                        {
+                            "id": f"{api_type}-{item_id}",
+                            "name": name,
+                            "category": label,
+                            "price": round(price, 2) if price >= 1 else round(price, 3),
+                            "volume": int(round(_to_float(line.get("volumePrimaryValue")))),
+                            "icon": icon,
+                        }
+                    )
+                return label, prim, cat_items
+            except Exception:
+                return label, None, []
+
+        results = await asyncio.gather(
+            *(fetch_category(api_type, label) for api_type, label in QUICK_PRICE_CATEGORIES)
+        )
+
+        for _, prim, cat_items in results:
+            if prim:
+                primary_currency = str(prim).lower()
+            items.extend(cat_items)
+
+    # Sort ascending by price
+    items.sort(key=lambda x: x["price"])
+
+    payload = {
+        "league": resolved_league,
+        "updatedAt": datetime.now(timezone.utc).strftime("%H:%M:%S UTC"),
+        "primaryCurrency": primary_currency,
+        "items": items,
+    }
+
+    _quick_prices_cache["key"] = league
+    _quick_prices_cache["timestamp"] = now
+    _quick_prices_cache["data"] = payload
     return {"cached": False, **payload}
